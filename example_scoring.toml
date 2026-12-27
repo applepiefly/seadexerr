@@ -12,6 +12,25 @@
 # fork. Set to false to get Japanese-only releases too, like upstream Seadexerr.
 dual_audio_only = true
 
+# Season packs only. Drop full remuxes: packs labelled as one with episodes over
+# 4 GB, unlabelled packs over 6 GB that don't look like encodes, and anything
+# over 10 GB per episode. On by default in this fork.
+exclude_remuxes = true
+
+# Season packs only. For each GB a typical episode is over `episode_gb`, the
+# release loses `oversize_weight` points. Larger releases can still win, e.g. when
+# there is nothing else. Set `episode_gb = 0` to turn this off.
+episode_gb = 4
+oversize_weight = 75
+
+# What to do when a new Best release is newer than the one Sonarr's files came
+# from. Off by default. Files that didn't come from Seadex are left alone.
+#   "off"  do nothing
+#   "log"  log which releases would be marked
+#   "on"   add "SeaDexNewer" to the release title, for a custom format to score
+#          (see "Replacing Older Releases" in the README)
+prefer_newer = "off"
+
 # Category weights
 best = 100          # release marked "Best" on releases.moe
 dual_audio = 50     # release marked Dual Audio (no effect while dual_audio_only is on)

@@ -14,9 +14,36 @@ fn default_best() -> i32 {
     100
 }
 
+/// Full remuxes are removed unless `exclude_remuxes` is turned off.
+fn default_exclude_remuxes() -> bool {
+    true
+}
+
 /// Only dual audio releases are returned unless `dual_audio_only` is turned off.
 fn default_dual_audio_only() -> bool {
     true
+}
+
+fn default_episode_gb() -> f64 {
+    4.0
+}
+
+/// A Best release up to 1.3 GB over the limit still beats a smaller one that
+/// isn't marked Best.
+fn default_oversize_weight() -> f64 {
+    75.0
+}
+
+/// What to do when a new best release is newer than the files Sonarr has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PreferNewer {
+    #[default]
+    Off,
+    /// Log what would be marked, but leave results unchanged
+    Log,
+    /// Mark the release title so a custom format can score it higher
+    On,
 }
 
 /// The scoring table that decides which release(s) get the seeder boost
@@ -26,6 +53,18 @@ pub struct ScoringConfig {
     /// Remove releases not marked Dual Audio on releases.moe from results entirely
     #[serde(default = "default_dual_audio_only")]
     pub dual_audio_only: bool,
+    /// Remove season packs that are full remuxes from results entirely
+    #[serde(default = "default_exclude_remuxes")]
+    pub exclude_remuxes: bool,
+    /// Episode size in GB above which season packs lose `oversize_weight` points
+    /// for each GB over. `0` turns this off.
+    #[serde(default = "default_episode_gb")]
+    pub episode_gb: f64,
+    #[serde(default = "default_oversize_weight")]
+    pub oversize_weight: f64,
+    /// Whether to mark a best release that is newer than the files Sonarr has
+    #[serde(default)]
+    pub prefer_newer: PreferNewer,
     /// Weight for releases marked Best on releases.moe
     #[serde(default = "default_best")]
     pub best: i32,
@@ -47,6 +86,10 @@ impl Default for ScoringConfig {
     fn default() -> Self {
         Self {
             dual_audio_only: default_dual_audio_only(),
+            exclude_remuxes: default_exclude_remuxes(),
+            episode_gb: default_episode_gb(),
+            oversize_weight: default_oversize_weight(),
+            prefer_newer: PreferNewer::default(),
             best: default_best(),
             dual_audio: 0,
             size_weight: 0,
@@ -72,13 +115,23 @@ impl ScoringConfig {
         }
     }
 
-    /// Whether a release should be removed from results based on its audio or tags.
+    /// Whether a release should be removed from results based on its audio, size or tags.
     pub fn is_excluded(&self, release: &Torrent) -> bool {
         (self.dual_audio_only && !release.dual_audio)
+            || (self.exclude_remuxes && release.is_remux)
             || self
                 .exclude_tags
                 .iter()
                 .any(|excluded| release.tags.contains(excluded))
+    }
+
+    /// Points lost for the part of a season pack's episode size over the limit.
+    fn oversize_penalty(&self, release: &Torrent) -> i128 {
+        if self.episode_gb <= 0.0 || release.feature_count < 2 {
+            return 0;
+        }
+        let over = release.episode_bytes as f64 / 1e9 - self.episode_gb;
+        (over.max(0.0) * self.oversize_weight) as i128
     }
 
     /// For each release, whether it is among the highest scorers in the set.
@@ -102,6 +155,7 @@ impl ScoringConfig {
                 if release.dual_audio {
                     base += i128::from(self.dual_audio);
                 }
+                base -= self.oversize_penalty(release);
                 for tag in &release.tags {
                     if let Some(tag_weight) = self.tags.get(tag) {
                         base += i128::from(*tag_weight);
@@ -135,7 +189,10 @@ mod tests {
             source_url: String::new(),
             info_hash: None,
             published: None,
+            created: None,
             feature_count: 0,
+            episode_bytes: 0,
+            is_remux: false,
             size_bytes: size,
             is_best: false,
             dual_audio: false,
@@ -261,6 +318,54 @@ mod tests {
     fn dual_audio_only_can_be_disabled() {
         let scoring: ScoringConfig = toml::from_str("dual_audio_only = false\n").unwrap();
         assert!(!scoring.is_excluded(&torrent("japanese", 100)));
+    }
+
+    #[test]
+    fn oversized_season_packs_lose_points() {
+        let scoring = ScoringConfig {
+            size_weight: 30,
+            ..Default::default()
+        };
+        let pack = |id: &str, episode_gb: f64, is_best: bool| Torrent {
+            is_best,
+            feature_count: 12,
+            episode_bytes: (episode_gb * 1e9) as u64,
+            ..torrent(id, (episode_gb * 12e9) as u64)
+        };
+        let winner = |a: Torrent, b: Torrent| {
+            let first = scoring.priorities(&[a.clone(), b.clone()])[0];
+            if first { a.id } else { b.id }
+        };
+
+        // Larger wins up to the limit, and smaller wins past it.
+        assert_eq!(winner(pack("3.9", 3.9, true), pack("2", 2.0, true)), "3.9");
+        assert_eq!(winner(pack("5", 5.0, true), pack("2", 2.0, true)), "2");
+        // A Best release can be a bit over, but not far over.
+        assert_eq!(winner(pack("4.8", 4.8, true), pack("2", 2.0, false)), "4.8");
+        assert_eq!(winner(pack("7", 7.0, true), pack("2", 2.0, false)), "2");
+        // With nothing smaller around, an oversized release still wins.
+        assert_eq!(scoring.priorities(&[pack("7", 7.0, true)]), vec![true]);
+    }
+
+    #[test]
+    fn remuxes_are_excluded_unless_disabled() {
+        let remux = Torrent {
+            dual_audio: true,
+            is_remux: true,
+            ..torrent("remux", 100)
+        };
+        assert!(ScoringConfig::default().is_excluded(&remux));
+        let scoring: ScoringConfig = toml::from_str("exclude_remuxes = false").unwrap();
+        assert!(!scoring.is_excluded(&remux));
+    }
+
+    #[test]
+    fn parses_prefer_newer() {
+        let parse = |toml| toml::from_str::<ScoringConfig>(toml).map(|config| config.prefer_newer);
+        assert_eq!(parse("").unwrap(), PreferNewer::Off);
+        assert_eq!(parse("prefer_newer = \"log\"").unwrap(), PreferNewer::Log);
+        assert_eq!(parse("prefer_newer = \"on\"").unwrap(), PreferNewer::On);
+        assert!(parse("prefer_newer = true").is_err());
     }
 
     #[test]

@@ -69,6 +69,21 @@ impl ReleasesClient {
         Ok(torrents)
     }
 
+    /// Whether any releases.moe entry lists a torrent with this info hash.
+    pub async fn is_listed(&self, info_hash: &str) -> Result<bool, ReleasesError> {
+        if !info_hash.chars().all(|ch| ch.is_ascii_hexdigit()) {
+            return Ok(false);
+        }
+        let payload = self
+            .fetch_entries_with(|params| {
+                let filter = format!("trs.infoHash ?= '{}'", info_hash.to_lowercase());
+                params.push(("filter".to_string(), filter));
+            })
+            .await?;
+
+        Ok(!payload.items.is_empty())
+    }
+
     async fn fetch_entries_with<F>(&self, configure: F) -> Result<EntriesResponse, ReleasesError>
     where
         F: FnOnce(&mut Vec<(String, String)>),
@@ -209,9 +224,15 @@ pub struct Torrent {
     pub source_url: String,
     pub info_hash: Option<String>,
     pub published: Option<OffsetDateTime>,
+    /// When the release was added to releases.moe. Unlike `published`, edits don't change it.
+    pub created: Option<OffsetDateTime>,
     /// Number of full-length files: one for a movie (plus any extras), several
     /// for a batch of episodes or movies.
     pub feature_count: usize,
+    /// Size of a typical episode in a season pack.
+    pub episode_bytes: u64,
+    /// Whether this is a season pack of full remuxes, see [`is_remux`].
+    pub is_remux: bool,
     pub size_bytes: u64,
     pub is_best: bool,
     pub dual_audio: bool,
@@ -229,6 +250,7 @@ impl Torrent {
     ) -> Self {
         let source_url = tracker.absolute_source_url(&record.url);
         let size_bytes = record.files.iter().map(|f| f.length).sum::<u64>();
+        let episode_bytes = episode_size(&record.files);
         Torrent {
             id: record.id,
             download_url,
@@ -238,7 +260,10 @@ impl Torrent {
                 .as_deref()
                 .and_then(parse_timestamp)
                 .or_else(|| record.created.as_deref().and_then(parse_timestamp)),
+            created: record.created.as_deref().and_then(parse_timestamp),
             feature_count: count_features(&record.files),
+            episode_bytes,
+            is_remux: is_remux(&record.files, episode_bytes),
             size_bytes,
             is_best: record.is_best,
             dual_audio: record.dual_audio,
@@ -272,6 +297,8 @@ struct TorrentRecord {
 #[derive(Debug, Clone, Deserialize)]
 struct TorrentFile {
     length: u64,
+    #[serde(default)]
+    name: String,
 }
 
 /// Counts files at least half the size of the largest one, so extras like
@@ -282,6 +309,47 @@ fn count_features(files: &[TorrentFile]) -> usize {
         .iter()
         .filter(|file| file.length >= largest / 2)
         .count()
+}
+
+/// The median size of the files at least a fifth the size of the largest one,
+/// so extras don't count and one long special doesn't skew the result.
+fn episode_size(files: &[TorrentFile]) -> u64 {
+    let largest = files.iter().map(|file| file.length).max().unwrap_or(0);
+    let mut sizes: Vec<u64> = files
+        .iter()
+        .map(|file| file.length)
+        .filter(|&length| length >= largest / 5)
+        .collect();
+    sizes.sort_unstable();
+    sizes.get(sizes.len() / 2).copied().unwrap_or(0)
+}
+
+/// Labelled remuxes smaller than this per episode, e.g. from DVDs, aren't
+/// treated as remuxes.
+const MIN_REMUX_EPISODE_BYTES: u64 = 4_000_000_000;
+/// Remuxes run at about 7 GB per episode and few encodes pass 6 GB, so a larger
+/// release without an encoder in its name is most likely an unlabelled remux.
+const MIN_UNLABELLED_REMUX_EPISODE_BYTES: u64 = 6_000_000_000;
+/// Nothing this large per episode is worth keeping, whatever it is.
+const MAX_ENCODE_EPISODE_BYTES: u64 = 10_000_000_000;
+/// Found in the names of encodes, but not of remuxes.
+const ENCODE_MARKERS: [&str; 7] = ["x264", "x265", "hevc", "h.265", "hi10", "10bit", "10-bit"];
+
+/// Whether a season pack is a full remux, going by its episode size and file
+/// names. A single feature is a movie, which this doesn't apply to.
+fn is_remux(files: &[TorrentFile], episode_bytes: u64) -> bool {
+    if count_features(files) < 2 || episode_bytes <= MIN_REMUX_EPISODE_BYTES {
+        return false;
+    }
+    let named = |markers: &[&str]| {
+        files.iter().any(|file| {
+            let name = file.name.to_lowercase();
+            markers.iter().any(|marker| name.contains(marker))
+        })
+    };
+    named(&["remux"])
+        || episode_bytes > MAX_ENCODE_EPISODE_BYTES
+        || (episode_bytes > MIN_UNLABELLED_REMUX_EPISODE_BYTES && !named(&ENCODE_MARKERS))
 }
 
 fn parse_timestamp(value: &str) -> Option<OffsetDateTime> {
@@ -406,7 +474,10 @@ mod tests {
     }
 
     fn make_file(length: u64) -> TorrentFile {
-        TorrentFile { length }
+        TorrentFile {
+            length,
+            name: String::new(),
+        }
     }
 
     fn make_entry(al_id: Option<AniListId>, trs: Vec<TorrentRecord>) -> EntryRecord {
@@ -496,6 +567,43 @@ mod tests {
         assert_eq!(count_features(&batch), 2);
 
         assert_eq!(count_features(&[]), 0);
+    }
+
+    #[test]
+    fn episode_size_ignores_extras_and_long_specials() {
+        // An hour-long premiere, regular episodes and a creditless opening.
+        let files = [9300, 3000, 3100, 3200, 150].map(make_file);
+        assert_eq!(episode_size(&files), 3200);
+        assert_eq!(episode_size(&[]), 0);
+    }
+
+    #[test]
+    fn detects_remuxes() {
+        let remux = |gigabytes: f64, name: &str| {
+            let files: Vec<TorrentFile> = (0..12)
+                .map(|_| TorrentFile {
+                    length: (gigabytes * 1e9) as u64,
+                    name: name.to_string(),
+                })
+                .collect();
+            is_remux(&files, episode_size(&files))
+        };
+        assert!(remux(7.0, "Show.S01E01.1080p.BluRay.REMUX.AVC.FLAC.mkv"));
+        assert!(remux(7.0, "S01E01-Reincarnation, in Another World.mkv"));
+        assert!(remux(11.0, "[Group] Show - 01 [BD x264 1080p].mkv"));
+
+        assert!(!remux(1.2, "Show.S01E01.480p.DVD.REMUX.mkv"));
+        assert!(!remux(5.0, "[Group] Show - 01 (BD 1080p).mkv"));
+        assert!(!remux(
+            6.2,
+            "[Group] Show - S02E01 (BD 1080p HEVC Opus).mkv"
+        ));
+
+        let movie = [TorrentFile {
+            length: 30_000_000_000,
+            name: "Movie.2020.BluRay.REMUX.mkv".to_string(),
+        }];
+        assert!(!is_remux(&movie, episode_size(&movie)));
     }
 
     #[test]

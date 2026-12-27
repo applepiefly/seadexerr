@@ -4,8 +4,10 @@ use std::sync::Arc;
 use crate::config::AppConfig;
 use crate::ids::{AniListId, TmdbId, TvdbId};
 use crate::mapping::{PlexAniBridgeMappings, TvdbMapping};
+use crate::newer;
 use crate::radarr::{RadarrClient, RadarrError};
 use crate::releases::{ReleasesClient, ReleasesError, Torrent, Tracker};
+use crate::scoring::PreferNewer;
 use crate::sonarr::{SonarrClient, SonarrError};
 use crate::torznab::{self, ANIME_CATEGORY, MOVIE_CATEGORY, TorznabItem};
 use thiserror::Error;
@@ -18,6 +20,11 @@ const MAX_RESPONSE_ITEMS: usize = 100;
 
 /// Cap on simultaneous Sonarr/Radarr title lookups during a generic search.
 const MAX_CONCURRENT_TITLE_LOOKUPS: usize = 8;
+
+/// Added to the title of a best release that is newer than the files Sonarr has.
+/// Only the feed title carries it, so files imported from that release lose it
+/// and a later best can replace them in turn.
+pub const NEWER_MARKER: &str = " SeaDexNewer";
 
 /// The upstream lookup a torrent's feed title comes from during a generic search.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -41,8 +48,9 @@ fn format_movie_feed_title(title: &str, year: u32) -> String {
 /// Tags a feed title with the releases.moe record id, so a new SeaDex pick never
 /// reuses the title of an already imported one (#59). Parentheses keep the
 /// *arrs from parsing the id as a release group, as they would with brackets.
-fn format_release_title(feed_title: &str, record_id: &str) -> String {
-    format!("{feed_title} Bluray 1080p remux ({record_id})")
+fn format_release_title(feed_title: &str, record_id: &str, newer: bool) -> String {
+    let marker = if newer { NEWER_MARKER } else { "" };
+    format!("{feed_title} Bluray 1080p remux{marker} ({record_id})")
 }
 
 /// Picks the earliest regular season. Specials (season 0) are skipped because
@@ -162,9 +170,14 @@ impl SearchService {
             return Ok((Vec::new(), 0));
         }
 
-        let torrents: Vec<Torrent> = collected
+        let collected: Vec<Torrent> = collected
             .into_iter()
             .filter(|item| item.feature_count > 1)
+            .collect();
+        let newer = self.newer_release(tvdb_id, season, &collected).await;
+
+        let torrents: Vec<Torrent> = collected
+            .into_iter()
             .filter(|item| !self.is_excluded(item))
             .collect();
         let total = torrents.len();
@@ -185,6 +198,7 @@ impl SearchService {
             torrents,
             feed_title,
             self.tv_category_ids(),
+            newer.as_deref(),
             offset,
             limit,
         );
@@ -265,6 +279,7 @@ impl SearchService {
             torrents,
             feed_title,
             self.movie_category_ids(),
+            None,
             offset,
             limit,
         );
@@ -339,21 +354,52 @@ impl SearchService {
             })
             .collect();
 
+        // Entries come with all of their torrents, so each can be ranked like in a
+        // search. Season packs and movies are searched for separately.
+        let mut groups: HashMap<(Option<AniListId>, bool), Vec<Torrent>> = HashMap::new();
+        for torrent in torrents.iter().filter(|torrent| !self.is_excluded(torrent)) {
+            groups
+                .entry((torrent.anilist_id, torrent.feature_count > 1))
+                .or_default()
+                .push(torrent.clone());
+        }
+        let mut preferred = HashSet::new();
+        for group in groups.values() {
+            let priorities = self.config.scoring.priorities(group);
+            preferred.extend(
+                group
+                    .iter()
+                    .zip(priorities)
+                    .filter(|(_, preferred)| *preferred)
+                    .map(|(torrent, _)| torrent.id.clone()),
+            );
+        }
+
         // Advertise each torrent under every title its AniList entry is mapped to,
         // so an entry mapped to both a TV season and a movie reaches both arrs.
         let mut targets: Vec<(Torrent, TitleKey)> = Vec::new();
+        // Every season pack of each entry, excluded ones included.
+        let mut season_packs: HashMap<(TvdbId, u32, AniListId), Vec<Torrent>> = HashMap::new();
 
         for torrent in torrents {
             let Some(anilist_id) = torrent.anilist_id else {
                 continue;
             };
 
-            if self.is_excluded(&torrent) {
-                continue;
-            }
-
             match self.title_keys(&torrent, anilist_id).await {
-                Ok(keys) => targets.extend(keys.into_iter().map(|key| (torrent.clone(), key))),
+                Ok(keys) => {
+                    for key in &keys {
+                        if let TitleKey::Tv { tvdb_id, season } = *key {
+                            season_packs
+                                .entry((tvdb_id, season, anilist_id))
+                                .or_default()
+                                .push(torrent.clone());
+                        }
+                    }
+                    if !self.is_excluded(&torrent) {
+                        targets.extend(keys.into_iter().map(|key| (torrent.clone(), key)));
+                    }
+                }
                 Err(error) => warn!(
                     torrent_id = %torrent.id,
                     %error,
@@ -372,6 +418,11 @@ impl SearchService {
 
         // Resolve each unique key against Sonarr/Radarr concurrently.
         let titles = self.resolve_titles_concurrently(&targets).await;
+
+        let mut newer = HashSet::new();
+        for ((tvdb_id, season, _), packs) in &season_packs {
+            newer.extend(self.newer_release(*tvdb_id, *season, packs).await);
+        }
 
         // Group torrents under their resolved feed titles.
         let mut items = Vec::with_capacity(targets.len());
@@ -392,7 +443,7 @@ impl SearchService {
         }
 
         for ((title, categories), torrents) in grouped_torrents {
-            items.extend(self.process_torrents(torrents, title, categories));
+            items.extend(self.process_torrents(torrents, title, categories, &preferred, &newer));
         }
 
         Ok((items, total))
@@ -553,12 +604,15 @@ impl SearchService {
         torrents: Vec<Torrent>,
         title: String,
         categories: Vec<u32>,
+        preferred: &HashSet<String>,
+        newer: &HashSet<String>,
     ) -> Vec<TorznabItem> {
         torrents
             .into_iter()
             .map(|release| {
-                let seeders = priority_seeders(release.tracker, release.is_best);
-                self.build_torznab_item(release, title.clone(), categories.clone(), seeders)
+                let seeders = priority_seeders(release.tracker, preferred.contains(&release.id));
+                let title = format_release_title(&title, &release.id, newer.contains(&release.id));
+                self.build_torznab_item(release, title, categories.clone(), seeders)
             })
             .collect()
     }
@@ -570,6 +624,7 @@ impl SearchService {
         torrents: Vec<Torrent>,
         title: String,
         categories: Vec<u32>,
+        newer: Option<&str>,
         offset: usize,
         limit: usize,
     ) -> Vec<TorznabItem> {
@@ -582,15 +637,79 @@ impl SearchService {
             .take(limit)
             .map(|(release, preferred)| {
                 let seeders = priority_seeders(release.tracker, preferred);
-                self.build_torznab_item(release, title.clone(), categories.clone(), seeders)
+                let is_newer = newer == Some(release.id.as_str());
+                let title = format_release_title(&title, &release.id, is_newer);
+                self.build_torznab_item(release, title, categories.clone(), seeders)
             })
             .collect()
+    }
+
+    /// The id of the best release in `releases`, one releases.moe entry's season
+    /// packs, if it is newer than the release Sonarr's files came from.
+    async fn newer_release(
+        &self,
+        tvdb_id: TvdbId,
+        season: u32,
+        releases: &[Torrent],
+    ) -> Option<String> {
+        let mode = self.config.scoring.prefer_newer;
+        if mode == PreferNewer::Off {
+            return None;
+        }
+
+        let pick = newer::candidate(releases, &self.config.scoring)?;
+        let is_newer = match self.is_newer(tvdb_id, season, pick, releases).await {
+            Ok(is_newer) => is_newer,
+            Err(error) => {
+                warn!(%tvdb_id, season, %error, "failed to compare a release with Sonarr's files");
+                false
+            }
+        };
+        if !is_newer {
+            return None;
+        }
+
+        info!(
+            %tvdb_id,
+            season,
+            torrent_id = %pick.id,
+            url = %pick.source_url,
+            size_bytes = pick.size_bytes,
+            marked = mode == PreferNewer::On,
+            "best release is newer than Sonarr's files"
+        );
+        (mode == PreferNewer::On).then(|| pick.id.clone())
+    }
+
+    async fn is_newer(
+        &self,
+        tvdb_id: TvdbId,
+        season: u32,
+        pick: &Torrent,
+        releases: &[Torrent],
+    ) -> Result<bool, ServiceError> {
+        let Some(sonarr) = self.sonarr.as_ref() else {
+            return Ok(false);
+        };
+        let files = sonarr.season_files(tvdb_id, season).await?;
+        let Some(unlisted) = newer::replaces(pick, releases, &files) else {
+            return Ok(false);
+        };
+
+        // A release listed under another entry covers other episodes of the
+        // season, so it hasn't been replaced.
+        for info_hash in unlisted {
+            if self.releases.is_listed(&info_hash).await? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     fn is_excluded(&self, release: &Torrent) -> bool {
         let excluded = self.config.scoring.is_excluded(release);
         if excluded {
-            trace!(torrent_id = %release.id, "excluding torrent due to audio or tags");
+            trace!(torrent_id = %release.id, "excluding torrent due to audio, size or tags");
         }
         excluded
     }
@@ -619,7 +738,7 @@ impl SearchService {
         };
 
         TorznabItem {
-            title: format_release_title(&title, &id),
+            title,
             guid: id,
             link: download_url,
             comments,
@@ -685,15 +804,31 @@ mod tests {
     #[test]
     fn release_title_includes_record_id() {
         assert_eq!(
-            format_release_title(&format_tv_feed_title("Frieren", 1), "q1w2e3r4t5y6u7i"),
+            format_release_title(
+                &format_tv_feed_title("Frieren", 1),
+                "q1w2e3r4t5y6u7i",
+                false
+            ),
             "Frieren S01 Bluray 1080p remux (q1w2e3r4t5y6u7i)"
         );
         assert_eq!(
-            format_release_title(&format_movie_feed_title("Akira", 1988), "q1w2e3r4t5y6u7i"),
+            format_release_title(&format_tv_feed_title("Frieren", 1), "q1w2e3r4t5y6u7i", true),
+            "Frieren S01 Bluray 1080p remux SeaDexNewer (q1w2e3r4t5y6u7i)"
+        );
+        assert_eq!(
+            format_release_title(
+                &format_movie_feed_title("Akira", 1988),
+                "q1w2e3r4t5y6u7i",
+                false
+            ),
             "Akira (1988) Bluray 1080p remux (q1w2e3r4t5y6u7i)"
         );
         assert_eq!(
-            format_release_title(&format_movie_feed_title("Akira", 0), "q1w2e3r4t5y6u7i"),
+            format_release_title(
+                &format_movie_feed_title("Akira", 0),
+                "q1w2e3r4t5y6u7i",
+                false
+            ),
             "Akira Bluray 1080p remux (q1w2e3r4t5y6u7i)"
         );
     }

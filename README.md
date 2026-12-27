@@ -4,8 +4,10 @@ A Prowlarr indexer for [Seadex](https://releases.moe/) torrents. Always get the 
 
 > [!IMPORTANT]
 > This is a fork of [Ryder-C/seadexerr](https://github.com/Ryder-C/seadexerr) that
-> only returns releases marked Dual Audio on Seadex. If a show or movie has none,
-> it returns nothing. Set `dual_audio_only = false` in `scoring.toml` to turn this off.
+> only returns releases marked Dual Audio on Seadex and skips full remuxes of
+> series. If that leaves nothing for a show or movie, it returns nothing. Set
+> `dual_audio_only` or `exclude_remuxes` to `false` in `scoring.toml` to turn these
+> off. It can also [replace older releases](#replacing-older-releases).
 
 > [!NOTE]
 > Seadexerr tags every release with the indexer flags `Freeleech25`, `DoubleUpload`,
@@ -88,11 +90,30 @@ In Sonarr or Radarr:
 ## Release Scoring
 
 When several releases exist for the same entry, Seadexerr picks the one you'd
-prefer. Only Dual Audio releases are considered, and by default it favors the
-Best one. To change what wins, make a `scoring.toml` in your data directory.
+prefer. By default it favors the Best release, unless its episodes are well over
+4 GB and there is a smaller one. To change what wins, make a `scoring.toml` in your data directory.
 
 See [`example_scoring.toml`](example_scoring.toml) for a fully commented file.
 Every option has a default, so keep only what you care about.
+
+## Replacing Older Releases
+
+All Seadex releases get the same custom format score, so Sonarr keeps an old one
+when Seadex picks a new best. Set `prefer_newer = "on"` in `scoring.toml` to have
+Seadexerr add `SeaDexNewer` to the title of a best release that is newer than the
+one your files came from. Then, in Sonarr:
+
+1. Create a **Custom Format** named `Seadex Newer` with a **Release Title**
+   condition of `\bSeaDexNewer\b`
+2. In your profile, give it a score of 1000
+3. Raise **Upgrade Until Custom Format Score** to your Seadex score plus 1000
+4. Set **Minimum Custom Format Score Increment** to 1000, so smaller bonuses don't
+   cause upgrades
+
+Imported files don't keep the marker, so the next new best can replace them too.
+Seasons with any file that didn't come from Seadex are left alone. Use
+`prefer_newer = "log"` first to see what would be replaced. This only applies to
+Sonarr.
 
 ## AnimeBytes Support
 

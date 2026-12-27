@@ -3,6 +3,7 @@ mod fs;
 mod http;
 mod ids;
 mod mapping;
+mod newer;
 mod radarr;
 mod releases;
 mod scoring;

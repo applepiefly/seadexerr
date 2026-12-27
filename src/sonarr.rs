@@ -6,14 +6,16 @@ use std::{
 };
 
 use reqwest::Client;
-use serde::Deserialize;
+use serde::{Deserialize, de::DeserializeOwned};
 use thiserror::Error;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::sync::{Mutex, RwLock};
 use tokio::task;
 use tracing::{trace, warn};
 
 use crate::config::SonarrConfig;
 use crate::ids::TvdbId;
+use crate::newer::{Grab, SeasonFiles};
 
 const CACHE_FILENAME: &str = "sonarr_titles.json";
 
@@ -106,6 +108,72 @@ impl SonarrClient {
         Ok(title)
     }
 
+    /// Traces the files Sonarr has for a season back to the torrents they came
+    /// from. Empty if Sonarr doesn't have the series or any files for the season.
+    pub async fn season_files(
+        &self,
+        tvdb_id: TvdbId,
+        season: u32,
+    ) -> Result<SeasonFiles, SonarrError> {
+        let series: Vec<LibrarySeries> = self
+            .get(tvdb_id, "api/v3/series", &[("tvdbId", tvdb_id.to_string())])
+            .await?;
+        let Some(series) = series.first() else {
+            return Ok(SeasonFiles::default());
+        };
+        let series_id = ("seriesId", series.id.to_string());
+
+        let mut files: Vec<EpisodeFile> = self
+            .get(
+                tvdb_id,
+                "api/v3/episodefile",
+                std::slice::from_ref(&series_id),
+            )
+            .await?;
+        files.retain(|file| file.season_number == season);
+        if files.is_empty() {
+            return Ok(SeasonFiles::default());
+        }
+
+        let history: Vec<HistoryRecord> = self
+            .get(
+                tvdb_id,
+                "api/v3/history/series",
+                &[series_id, ("seasonNumber", season.to_string())],
+            )
+            .await?;
+
+        Ok(trace_files(&files, &history))
+    }
+
+    async fn get<T: DeserializeOwned>(
+        &self,
+        tvdb_id: TvdbId,
+        path: &str,
+        params: &[(&str, String)],
+    ) -> Result<T, SonarrError> {
+        let mut url = self.config.url.join(path).map_err(SonarrError::Url)?;
+        url.query_pairs_mut().extend_pairs(params);
+
+        let response = self
+            .http
+            .get(url)
+            .header("X-Api-Key", &self.config.api_key)
+            .send()
+            .await?;
+
+        let status = response.status();
+        if !status.is_success() {
+            return Err(SonarrError::Api {
+                tvdb_id,
+                status: status.as_u16(),
+                body: response.text().await.unwrap_or_default(),
+            });
+        }
+
+        Ok(response.json().await?)
+    }
+
     async fn cached_title(&self, tvdb_id: TvdbId) -> Option<String> {
         let guard = self.cache.read().await;
         guard.get(&tvdb_id).cloned()
@@ -159,6 +227,98 @@ impl SonarrClient {
 struct SeriesLookupEntry {
     #[serde(default)]
     title: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LibrarySeries {
+    id: u32,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EpisodeFile {
+    id: u32,
+    season_number: u32,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HistoryRecord {
+    event_type: String,
+    #[serde(default)]
+    source_title: String,
+    date: String,
+    download_id: Option<String>,
+    #[serde(default)]
+    data: HistoryData,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct HistoryData {
+    file_id: Option<String>,
+}
+
+/// Links each file to its import, and that import to the grab sharing its
+/// download id, which is the info hash for torrents.
+fn trace_files(files: &[EpisodeFile], history: &[HistoryRecord]) -> SeasonFiles {
+    let mut grabs: HashMap<String, Grab> = HashMap::new();
+    let mut imports: HashMap<&str, String> = HashMap::new();
+
+    for record in history {
+        let Some(download_id) = record.download_id.as_deref().map(str::to_lowercase) else {
+            continue;
+        };
+        match record.event_type.as_str() {
+            "grabbed" => {
+                let Ok(date) = OffsetDateTime::parse(&record.date, &Rfc3339) else {
+                    continue;
+                };
+                let grab = Grab {
+                    info_hash: download_id.clone(),
+                    date,
+                    from_seadexerr: is_generated_title(&record.source_title),
+                };
+                // The same torrent can be grabbed more than once; keep the latest.
+                match grabs.get(&download_id) {
+                    Some(known) if known.date >= date => {}
+                    _ => {
+                        grabs.insert(download_id, grab);
+                    }
+                }
+            }
+            "downloadFolderImported" => {
+                if let Some(file_id) = record.data.file_id.as_deref() {
+                    imports.insert(file_id, download_id);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    SeasonFiles {
+        sources: files
+            .iter()
+            .map(|file| {
+                let download_id = imports.get(file.id.to_string().as_str())?;
+                grabs.get(download_id).cloned()
+            })
+            .collect(),
+        grabbed: grabs.into_keys().collect(),
+    }
+}
+
+/// Recognizes season pack titles made by Seadexerr, including those from before
+/// record ids were added to them.
+fn is_generated_title(title: &str) -> bool {
+    let without_id = match title.rsplit_once(" (") {
+        Some((rest, id)) if id.ends_with(')') => rest,
+        _ => title,
+    };
+    without_id
+        .strip_suffix(crate::service::NEWER_MARKER)
+        .map_or(without_id, str::trim_end)
+        .ends_with(" Bluray 1080p remux")
 }
 
 fn load_cache(path: &Path) -> Result<HashMap<TvdbId, String>, SonarrError> {
@@ -237,6 +397,55 @@ pub enum SonarrError {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn traces_files_to_their_grabs() {
+        let files: Vec<EpisodeFile> = serde_json::from_str(
+            r#"[{"id":1,"seasonNumber":2},{"id":2,"seasonNumber":2},{"id":3,"seasonNumber":2}]"#,
+        )
+        .unwrap();
+        let history: Vec<HistoryRecord> = serde_json::from_str(
+            r#"[
+                {"eventType":"downloadFolderImported","sourceTitle":"[FLE] Show - S02E01","date":"2026-12-24T04:48:04Z","downloadId":"4574ACA7","data":{"fileId":"1"}},
+                {"eventType":"downloadFolderImported","sourceTitle":"Show - S02E02","date":"2026-12-20T04:48:04Z","downloadId":"BEEF","data":{"fileId":"2"}},
+                {"eventType":"downloadFolderImported","sourceTitle":"Show - S02E03","date":"2026-12-20T04:48:04Z","data":{"fileId":"3"}},
+                {"eventType":"grabbed","sourceTitle":"Show S02 Bluray 1080p remux (sixoni30q6a4q8g)","date":"2026-12-24T03:29:47Z","downloadId":"4574ACA7","data":{"indexer":"Seadexerr"}},
+                {"eventType":"grabbed","sourceTitle":"[Yameii] Show S2 [English Dub]","date":"2026-12-20T03:29:47Z","downloadId":"BEEF","data":{}}
+            ]"#,
+        )
+        .unwrap();
+
+        let traced = trace_files(&files, &history);
+        assert_eq!(
+            traced.sources,
+            vec![
+                Some(Grab {
+                    info_hash: "4574aca7".to_string(),
+                    date: OffsetDateTime::parse("2026-12-24T03:29:47Z", &Rfc3339).unwrap(),
+                    from_seadexerr: true,
+                }),
+                Some(Grab {
+                    info_hash: "beef".to_string(),
+                    date: OffsetDateTime::parse("2026-12-20T03:29:47Z", &Rfc3339).unwrap(),
+                    from_seadexerr: false,
+                }),
+                None,
+            ]
+        );
+        assert_eq!(traced.grabbed.len(), 2);
+    }
+
+    #[test]
+    fn recognizes_generated_titles() {
+        assert!(is_generated_title("Code Geass S01 Bluray 1080p remux"));
+        assert!(is_generated_title(
+            "Solo Leveling S02 Bluray 1080p remux (sixoni30q6a4q8g)"
+        ));
+        assert!(is_generated_title(
+            "Solo Leveling S02 Bluray 1080p remux SeaDexNewer (sixoni30q6a4q8g)"
+        ));
+        assert!(!is_generated_title("Show S01 1080p BluRay Remux-GROUP"));
+    }
 
     fn make_config() -> SonarrConfig {
         SonarrConfig {
