@@ -157,7 +157,9 @@ fn replaces(
             }
             None => {
                 unlisted.insert(grab.info_hash.clone());
-                grab.from_seadexerr && grab.date < created
+                // A repack can take over the old release's record, which then
+                // keeps its creation date, so go by the last edit instead.
+                grab.from_seadexerr && grab.date < pick.published.unwrap_or(created)
             }
         };
         if !older {
@@ -269,6 +271,23 @@ mod tests {
         );
         // Grabbed when the pick was already available.
         let later = files(vec![grab(REMOVED, 6)]);
+        assert_eq!(check(&releases[0], &releases, &later), None);
+    }
+
+    #[test]
+    fn replaces_a_release_repacked_in_place() {
+        let repacked = Torrent {
+            published: Some(day(5)),
+            ..release(NEW, 1)
+        };
+        let releases = [repacked];
+        let have_old = files(vec![grab(OLD, 2)]);
+        assert_eq!(
+            check(&releases[0], &releases, &have_old),
+            Some(vec![OLD.to_string()])
+        );
+        // Edited before the grab, so the files came from something else.
+        let later = files(vec![grab(OLD, 6)]);
         assert_eq!(check(&releases[0], &releases, &later), None);
     }
 
