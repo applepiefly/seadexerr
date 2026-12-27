@@ -2,6 +2,11 @@
 
 A Prowlarr indexer for [Seadex](https://releases.moe/) torrents. Always get the best Seadex release.
 
+> [!IMPORTANT]
+> This is a fork of [Ryder-C/seadexerr](https://github.com/Ryder-C/seadexerr) that
+> only returns releases marked Dual Audio on Seadex. If a show or movie has none,
+> it returns nothing. Set `dual_audio_only = false` in `scoring.toml` to turn this off.
+
 > [!NOTE]
 > Seadexerr tags every release with the indexer flags `Freeleech25`, `DoubleUpload`,
 > `Internal` and `Scene`. Releases from other indexers almost never have all four.
@@ -11,7 +16,7 @@ A Prowlarr indexer for [Seadex](https://releases.moe/) torrents. Always get the 
 ```yaml
 services:
   seadexerr:
-    image: ghcr.io/ryder-c/seadexerr:latest
+    image: ghcr.io/applepiefly/seadexerr:latest
     container_name: seadexerr
     environment:
       - SONARR_BASE_URL=http://localhost:8989/
@@ -46,7 +51,7 @@ Most can be left as default
 ```yaml
 services:
   seadexerr:
-    image: ghcr.io/ryder-c/seadexerr:latest
+    image: ghcr.io/applepiefly/seadexerr:latest
     environment:
       - SONARR_API_KEY_FILE=/run/secrets/sonarr_api_key
     secrets:
@@ -83,8 +88,8 @@ In Sonarr or Radarr:
 ## Release Scoring
 
 When several releases exist for the same entry, Seadexerr picks the one you'd
-prefer. By default it favors the Best release. To change what wins, make a
-`scoring.toml` in your data directory.
+prefer. Only Dual Audio releases are considered, and by default it favors the
+Best one. To change what wins, make a `scoring.toml` in your data directory.
 
 See [`example_scoring.toml`](example_scoring.toml) for a fully commented file.
 Every option has a default, so keep only what you care about.

@@ -14,10 +14,18 @@ fn default_best() -> i32 {
     100
 }
 
+/// Only dual audio releases are returned unless `dual_audio_only` is turned off.
+fn default_dual_audio_only() -> bool {
+    true
+}
+
 /// The scoring table that decides which release(s) get the seeder boost
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScoringConfig {
+    /// Remove releases not marked Dual Audio on releases.moe from results entirely
+    #[serde(default = "default_dual_audio_only")]
+    pub dual_audio_only: bool,
     /// Weight for releases marked Best on releases.moe
     #[serde(default = "default_best")]
     pub best: i32,
@@ -38,6 +46,7 @@ pub struct ScoringConfig {
 impl Default for ScoringConfig {
     fn default() -> Self {
         Self {
+            dual_audio_only: default_dual_audio_only(),
             best: default_best(),
             dual_audio: 0,
             size_weight: 0,
@@ -63,11 +72,13 @@ impl ScoringConfig {
         }
     }
 
-    /// Whether a release should be removed from results based on its tags.
-    pub fn is_excluded(&self, tags: &[String]) -> bool {
-        self.exclude_tags
-            .iter()
-            .any(|excluded| tags.iter().any(|tag| tag == excluded))
+    /// Whether a release should be removed from results based on its audio or tags.
+    pub fn is_excluded(&self, release: &Torrent) -> bool {
+        (self.dual_audio_only && !release.dual_audio)
+            || self
+                .exclude_tags
+                .iter()
+                .any(|excluded| release.tags.contains(excluded))
     }
 
     /// For each release, whether it is among the highest scorers in the set.
@@ -216,9 +227,40 @@ mod tests {
             exclude_tags: vec!["Deband Required".to_string()],
             ..Default::default()
         };
-        assert!(scoring.is_excluded(&["Deband Required".to_string()]));
-        assert!(!scoring.is_excluded(&["HDR".to_string()]));
-        assert!(!scoring.is_excluded(&[]));
+        let tagged = |tags: &[&str]| Torrent {
+            dual_audio: true,
+            tags: tags.iter().map(|tag| tag.to_string()).collect(),
+            ..torrent("a", 100)
+        };
+        assert!(scoring.is_excluded(&tagged(&["Deband Required"])));
+        assert!(!scoring.is_excluded(&tagged(&["HDR"])));
+        assert!(!scoring.is_excluded(&tagged(&[])));
+    }
+
+    #[test]
+    fn only_dual_audio_is_kept_by_default() {
+        let dual = Torrent {
+            dual_audio: true,
+            ..torrent("dual", 100)
+        };
+        let japanese_best = Torrent {
+            is_best: true,
+            ..torrent("japanese", 100)
+        };
+
+        // Configs written for upstream Seadexerr don't mention the option.
+        for toml in ["", "best = 100\ndual_audio = 500\n"] {
+            let scoring: ScoringConfig = toml::from_str(toml).unwrap();
+            assert!(!scoring.is_excluded(&dual));
+            assert!(scoring.is_excluded(&japanese_best));
+        }
+        assert!(ScoringConfig::default().is_excluded(&japanese_best));
+    }
+
+    #[test]
+    fn dual_audio_only_can_be_disabled() {
+        let scoring: ScoringConfig = toml::from_str("dual_audio_only = false\n").unwrap();
+        assert!(!scoring.is_excluded(&torrent("japanese", 100)));
     }
 
     #[test]
