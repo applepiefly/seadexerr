@@ -174,7 +174,13 @@ impl SearchService {
             .into_iter()
             .filter(|item| item.feature_count > 1)
             .collect();
-        let newer = self.newer_release(tvdb_id, season, &collected).await;
+        let newer = match &self.sonarr {
+            Some(sonarr) => {
+                let scoring = &self.config.scoring;
+                newer::find(sonarr, &self.releases, scoring, tvdb_id, season, &collected).await
+            }
+            None => None,
+        };
 
         let torrents: Vec<Torrent> = collected
             .into_iter()
@@ -371,7 +377,7 @@ impl SearchService {
                     .iter()
                     .zip(priorities)
                     .filter(|(_, preferred)| *preferred)
-                    .map(|(torrent, _)| torrent.id.clone()),
+                    .map(|(torrent, _)| (torrent.anilist_id, torrent.id.clone())),
             );
         }
 
@@ -379,7 +385,7 @@ impl SearchService {
         // so an entry mapped to both a TV season and a movie reaches both arrs.
         let mut targets: Vec<(Torrent, TitleKey)> = Vec::new();
         // Every season pack of each entry, excluded ones included.
-        let mut season_packs: HashMap<(TvdbId, u32, AniListId), Vec<Torrent>> = HashMap::new();
+        let mut season_packs: HashMap<(TitleKey, AniListId), Vec<Torrent>> = HashMap::new();
 
         for torrent in torrents {
             let Some(anilist_id) = torrent.anilist_id else {
@@ -389,9 +395,9 @@ impl SearchService {
             match self.title_keys(&torrent, anilist_id).await {
                 Ok(keys) => {
                     for key in &keys {
-                        if let TitleKey::Tv { tvdb_id, season } = *key {
+                        if matches!(key, TitleKey::Tv { .. }) {
                             season_packs
-                                .entry((tvdb_id, season, anilist_id))
+                                .entry((*key, anilist_id))
                                 .or_default()
                                 .push(torrent.clone());
                         }
@@ -419,15 +425,9 @@ impl SearchService {
         // Resolve each unique key against Sonarr/Radarr concurrently.
         let titles = self.resolve_titles_concurrently(&targets).await;
 
-        let mut newer = HashSet::new();
-        for ((tvdb_id, season, _), packs) in &season_packs {
-            newer.extend(self.newer_release(*tvdb_id, *season, packs).await);
-        }
+        let newer = self.find_newer_concurrently(&targets, season_packs).await;
 
-        // Group torrents under their resolved feed titles.
         let mut items = Vec::with_capacity(targets.len());
-        let mut grouped_torrents: HashMap<(String, Vec<u32>), Vec<Torrent>> = HashMap::new();
-
         for (torrent, key) in targets {
             let Some(title) = titles.get(&key) else {
                 continue;
@@ -436,14 +436,11 @@ impl SearchService {
                 TitleKey::Tv { .. } => self.tv_category_ids(),
                 TitleKey::Movie { .. } => self.movie_category_ids(),
             };
-            grouped_torrents
-                .entry((title.clone(), categories))
-                .or_default()
-                .push(torrent);
-        }
-
-        for ((title, categories), torrents) in grouped_torrents {
-            items.extend(self.process_torrents(torrents, title, categories, &preferred, &newer));
+            let is_preferred = preferred.contains(&(torrent.anilist_id, torrent.id.clone()));
+            let is_newer = newer.contains(&(key, torrent.id.clone()));
+            let seeders = priority_seeders(torrent.tracker, is_preferred);
+            let title = format_release_title(title, &torrent.id, is_newer);
+            items.push(self.build_torznab_item(torrent, title, categories, seeders));
         }
 
         Ok((items, total))
@@ -535,6 +532,56 @@ impl SearchService {
         titles
     }
 
+    /// The releases in `targets` that are newer than the files Sonarr has, along
+    /// with the season each is newer for.
+    async fn find_newer_concurrently(
+        &self,
+        targets: &[(Torrent, TitleKey)],
+        season_packs: HashMap<(TitleKey, AniListId), Vec<Torrent>>,
+    ) -> HashSet<(TitleKey, String)> {
+        let mut newer = HashSet::new();
+        let Some(sonarr) = &self.sonarr else {
+            return newer;
+        };
+        if self.config.scoring.prefer_newer == PreferNewer::Off {
+            return newer;
+        }
+
+        let requested: HashSet<TitleKey> = targets.iter().map(|(_, key)| *key).collect();
+        let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_TITLE_LOOKUPS));
+        let mut checks: JoinSet<Option<(TitleKey, String)>> = JoinSet::new();
+
+        for ((key, _), packs) in season_packs {
+            let TitleKey::Tv { tvdb_id, season } = key else {
+                continue;
+            };
+            if !requested.contains(&key) {
+                continue;
+            }
+            let semaphore = semaphore.clone();
+            let sonarr = sonarr.clone();
+            let releases = self.releases.clone();
+            let scoring = self.config.scoring.clone();
+            checks.spawn(async move {
+                let _permit = semaphore
+                    .acquire_owned()
+                    .await
+                    .expect("newer release semaphore is never closed");
+                newer::find(&sonarr, &releases, &scoring, tvdb_id, season, &packs)
+                    .await
+                    .map(|id| (key, id))
+            });
+        }
+
+        while let Some(joined) = checks.join_next().await {
+            match joined {
+                Ok(found) => newer.extend(found),
+                Err(error) => warn!(%error, "newer release task failed"),
+            }
+        }
+        newer
+    }
+
     pub async fn resolve_feed_title(
         &self,
         tvdb_id: TvdbId,
@@ -599,24 +646,6 @@ impl SearchService {
         vec![MOVIE_CATEGORY.id]
     }
 
-    fn process_torrents(
-        &self,
-        torrents: Vec<Torrent>,
-        title: String,
-        categories: Vec<u32>,
-        preferred: &HashSet<String>,
-        newer: &HashSet<String>,
-    ) -> Vec<TorznabItem> {
-        torrents
-            .into_iter()
-            .map(|release| {
-                let seeders = priority_seeders(release.tracker, preferred.contains(&release.id));
-                let title = format_release_title(&title, &release.id, newer.contains(&release.id));
-                self.build_torznab_item(release, title, categories.clone(), seeders)
-            })
-            .collect()
-    }
-
     /// Ranks the full torrent set, then returns the `offset`/`limit` page. Scoring
     /// must see every candidate so the preferred pick is stable across pages.
     fn process_torrents_ranked(
@@ -642,68 +671,6 @@ impl SearchService {
                 self.build_torznab_item(release, title, categories.clone(), seeders)
             })
             .collect()
-    }
-
-    /// The id of the best release in `releases`, one releases.moe entry's season
-    /// packs, if it is newer than the release Sonarr's files came from.
-    async fn newer_release(
-        &self,
-        tvdb_id: TvdbId,
-        season: u32,
-        releases: &[Torrent],
-    ) -> Option<String> {
-        let mode = self.config.scoring.prefer_newer;
-        if mode == PreferNewer::Off {
-            return None;
-        }
-
-        let pick = newer::candidate(releases, &self.config.scoring)?;
-        let is_newer = match self.is_newer(tvdb_id, season, pick, releases).await {
-            Ok(is_newer) => is_newer,
-            Err(error) => {
-                warn!(%tvdb_id, season, %error, "failed to compare a release with Sonarr's files");
-                false
-            }
-        };
-        if !is_newer {
-            return None;
-        }
-
-        info!(
-            %tvdb_id,
-            season,
-            torrent_id = %pick.id,
-            url = %pick.source_url,
-            size_bytes = pick.size_bytes,
-            marked = mode == PreferNewer::On,
-            "best release is newer than Sonarr's files"
-        );
-        (mode == PreferNewer::On).then(|| pick.id.clone())
-    }
-
-    async fn is_newer(
-        &self,
-        tvdb_id: TvdbId,
-        season: u32,
-        pick: &Torrent,
-        releases: &[Torrent],
-    ) -> Result<bool, ServiceError> {
-        let Some(sonarr) = self.sonarr.as_ref() else {
-            return Ok(false);
-        };
-        let files = sonarr.season_files(tvdb_id, season).await?;
-        let Some(unlisted) = newer::replaces(pick, releases, &files) else {
-            return Ok(false);
-        };
-
-        // A release listed under another entry covers other episodes of the
-        // season, so it hasn't been replaced.
-        for info_hash in unlisted {
-            if self.releases.is_listed(&info_hash).await? {
-                return Ok(false);
-            }
-        }
-        Ok(true)
     }
 
     fn is_excluded(&self, release: &Torrent) -> bool {

@@ -18,7 +18,7 @@ A Prowlarr indexer for [Seadex](https://releases.moe/) torrents. Always get the 
 ```yaml
 services:
   seadexerr:
-    image: ghcr.io/applepiefly/seadexerr:latest
+    image: ghcr.io/applepiefly/seadexerr:main
     container_name: seadexerr
     environment:
       - SONARR_BASE_URL=http://localhost:8989/
@@ -53,7 +53,7 @@ Most can be left as default
 ```yaml
 services:
   seadexerr:
-    image: ghcr.io/applepiefly/seadexerr:latest
+    image: ghcr.io/applepiefly/seadexerr:main
     environment:
       - SONARR_API_KEY_FILE=/run/secrets/sonarr_api_key
     secrets:
@@ -91,7 +91,8 @@ In Sonarr or Radarr:
 
 When several releases exist for the same entry, Seadexerr picks the one you'd
 prefer. By default it favors the Best release, unless its episodes are well over
-4 GB and there is a smaller one. To change what wins, make a `scoring.toml` in your data directory.
+4 GB and there is a smaller one. To change what wins, make a `scoring.toml` in
+your data directory.
 
 See [`example_scoring.toml`](example_scoring.toml) for a fully commented file.
 Every option has a default, so keep only what you care about.
@@ -101,13 +102,13 @@ Every option has a default, so keep only what you care about.
 All Seadex releases get the same custom format score, so Sonarr keeps an old one
 when Seadex picks a new best. Set `prefer_newer = "on"` in `scoring.toml` to have
 Seadexerr add `SeaDexNewer` to the title of a best release that is newer than the
-one your files came from. Then, in Sonarr:
+one your files came from, once that one is no longer marked Best. Then, in Sonarr:
 
 1. Create a **Custom Format** named `Seadex Newer` with a **Release Title**
    condition of `\bSeaDexNewer\b`
 2. In your profile, give it a score of 1000
 3. Raise **Upgrade Until Custom Format Score** to your Seadex score plus 1000
-4. Set **Minimum Custom Format Score Increment** to 1000, so smaller bonuses don't
+4. Set **Minimum Custom Format Score Increment** to 500, so smaller bonuses don't
    cause upgrades
 
 Imported files don't keep the marker, so the next new best can replace them too.

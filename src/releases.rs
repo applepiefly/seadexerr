@@ -311,17 +311,20 @@ fn count_features(files: &[TorrentFile]) -> usize {
         .count()
 }
 
-/// The median size of the files at least a fifth the size of the largest one,
-/// so extras don't count and one long special doesn't skew the result.
+/// The file size at which files that large or larger make up half of the torrent.
+/// Unlike an average, extras, a long special or a bundled movie barely affect it.
 fn episode_size(files: &[TorrentFile]) -> u64 {
-    let largest = files.iter().map(|file| file.length).max().unwrap_or(0);
-    let mut sizes: Vec<u64> = files
-        .iter()
-        .map(|file| file.length)
-        .filter(|&length| length >= largest / 5)
-        .collect();
-    sizes.sort_unstable();
-    sizes.get(sizes.len() / 2).copied().unwrap_or(0)
+    let mut sizes: Vec<u64> = files.iter().map(|file| file.length).collect();
+    sizes.sort_unstable_by(|a, b| b.cmp(a));
+    let total: u64 = sizes.iter().sum();
+    let mut seen = 0;
+    sizes
+        .into_iter()
+        .find(|size| {
+            seen += size;
+            seen * 2 >= total
+        })
+        .unwrap_or(0)
 }
 
 /// Labelled remuxes smaller than this per episode, e.g. from DVDs, aren't
@@ -333,7 +336,9 @@ const MIN_UNLABELLED_REMUX_EPISODE_BYTES: u64 = 6_000_000_000;
 /// Nothing this large per episode is worth keeping, whatever it is.
 const MAX_ENCODE_EPISODE_BYTES: u64 = 10_000_000_000;
 /// Found in the names of encodes, but not of remuxes.
-const ENCODE_MARKERS: [&str; 7] = ["x264", "x265", "hevc", "h.265", "hi10", "10bit", "10-bit"];
+const ENCODE_MARKERS: [&str; 9] = [
+    "x264", "x265", "hevc", "h265", "h.265", "av1", "hi10", "10bit", "10-bit",
+];
 
 /// Whether a season pack is a full remux, going by its episode size and file
 /// names. A single feature is a movie, which this doesn't apply to.
@@ -570,10 +575,14 @@ mod tests {
     }
 
     #[test]
-    fn episode_size_ignores_extras_and_long_specials() {
+    fn episode_size_ignores_outliers() {
         // An hour-long premiere, regular episodes and a creditless opening.
         let files = [9300, 3000, 3100, 3200, 150].map(make_file);
         assert_eq!(episode_size(&files), 3200);
+        // Bundled movies.
+        let mut files: Vec<TorrentFile> = (0..24).map(|_| make_file(1500)).collect();
+        files.extend([12000, 12000].map(make_file));
+        assert_eq!(episode_size(&files), 1500);
         assert_eq!(episode_size(&[]), 0);
     }
 
