@@ -1,12 +1,12 @@
 # Seadexerr
 
-A Prowlarr indexer for [Seadex](https://releases.moe/) torrents. Always get the best Seadex release.
+A Prowlarr indexer for [Seadex](https://seadex.moe/) torrents. Always get the best Seadex release.
 
 > [!IMPORTANT]
 > This is a fork of [Ryder-C/seadexerr](https://github.com/Ryder-C/seadexerr) that
 > only returns releases marked Dual Audio on Seadex and skips full remuxes of
 > series. If that leaves nothing for a show or movie, it returns nothing. Set
-> `dual_audio_only` or `exclude_remuxes` to `false` in `scoring.toml` to turn these
+> `require_tags = []` or `exclude_remuxes = false` in `scoring.toml` to turn these
 > off. It can also [replace older releases](#replacing-older-releases).
 
 > [!NOTE]

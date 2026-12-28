@@ -45,7 +45,7 @@ fn format_movie_feed_title(title: &str, year: u32) -> String {
     }
 }
 
-/// Tags a feed title with the releases.moe record id, so a new SeaDex pick never
+/// Tags a feed title with the SeaDex record id, so a new SeaDex pick never
 /// reuses the title of an already imported one (#59). Parentheses keep the
 /// *arrs from parsing the id as a release group, as they would with brackets.
 fn format_release_title(feed_title: &str, record_id: &str, newer: bool) -> String {
@@ -154,7 +154,7 @@ impl SearchService {
             }
         };
 
-        trace!(%tvdb_id, season, %anilist_id, "querying releases.moe");
+        trace!(%tvdb_id, season, %anilist_id, "querying SeaDex");
 
         let collected: Vec<Torrent> = self
             .releases
@@ -165,7 +165,7 @@ impl SearchService {
         if collected.is_empty() {
             info!(
                 %tvdb_id,
-                season, %anilist_id, "no releases found on releases.moe; returning empty result set"
+                season, %anilist_id, "no releases found on SeaDex; returning empty result set"
             );
             return Ok((Vec::new(), 0));
         }
@@ -184,7 +184,7 @@ impl SearchService {
 
         let torrents: Vec<Torrent> = collected
             .into_iter()
-            .filter(|item| !self.is_excluded(item))
+            .filter(|item| self.is_allowed(item))
             .collect();
         let total = torrents.len();
 
@@ -245,7 +245,7 @@ impl SearchService {
 
         trace!(
             %tmdb_id,
-            %anilist_id, limit, "movie-search querying releases.moe"
+            %anilist_id, limit, "movie-search querying SeaDex"
         );
 
         let collected: Vec<Torrent> = self
@@ -257,7 +257,7 @@ impl SearchService {
         if collected.is_empty() {
             info!(
                 %tmdb_id,
-                %anilist_id, "no releases found on releases.moe; returning empty result set"
+                %anilist_id, "no releases found on SeaDex; returning empty result set"
             );
             return Ok((Vec::new(), 0));
         }
@@ -265,7 +265,7 @@ impl SearchService {
         let torrents: Vec<Torrent> = collected
             .into_iter()
             .filter(|item| item.feature_count == 1)
-            .filter(|item| !self.is_excluded(item))
+            .filter(|item| self.is_allowed(item))
             .collect();
         let total = torrents.len();
 
@@ -363,7 +363,7 @@ impl SearchService {
         // Entries come with all of their torrents, so each can be ranked like in a
         // search. Season packs and movies are searched for separately.
         let mut groups: HashMap<(Option<AniListId>, bool), Vec<Torrent>> = HashMap::new();
-        for torrent in torrents.iter().filter(|torrent| !self.is_excluded(torrent)) {
+        for torrent in torrents.iter().filter(|torrent| self.is_allowed(torrent)) {
             groups
                 .entry((torrent.anilist_id, torrent.feature_count > 1))
                 .or_default()
@@ -402,7 +402,7 @@ impl SearchService {
                                 .push(torrent.clone());
                         }
                     }
-                    if !self.is_excluded(&torrent) {
+                    if self.is_allowed(&torrent) {
                         targets.extend(keys.into_iter().map(|key| (torrent.clone(), key)));
                     }
                 }
@@ -673,12 +673,12 @@ impl SearchService {
             .collect()
     }
 
-    fn is_excluded(&self, release: &Torrent) -> bool {
-        let excluded = self.config.scoring.is_excluded(release);
-        if excluded {
-            trace!(torrent_id = %release.id, "excluding torrent due to audio, size or tags");
+    fn is_allowed(&self, release: &Torrent) -> bool {
+        let allowed = self.config.scoring.is_allowed(release);
+        if !allowed {
+            trace!(torrent_id = %release.id, "excluding torrent due to its labels or size");
         }
-        excluded
+        allowed
     }
 
     fn build_torznab_item(

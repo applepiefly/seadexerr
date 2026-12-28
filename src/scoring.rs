@@ -8,6 +8,11 @@ use crate::releases::Torrent;
 
 pub const SCORING_FILE: &str = "scoring.toml";
 
+/// Labels SeaDex stores as separate fields instead of tags. The tag filters
+/// accept them as if they were tags.
+const BEST_LABEL: &str = "Best";
+const DUAL_AUDIO_LABEL: &str = "Dual Audio";
+
 /// Default weight for releases marked Best, applied when `best` is unset.
 /// Large enough to dominate, so an empty/absent table just prioritizes Best.
 fn default_best() -> i32 {
@@ -19,9 +24,9 @@ fn default_exclude_remuxes() -> bool {
     true
 }
 
-/// Only dual audio releases are returned unless `dual_audio_only` is turned off.
-fn default_dual_audio_only() -> bool {
-    true
+/// Only dual audio releases are returned unless `require_tags` is set.
+fn default_require_tags() -> Vec<String> {
+    vec![DUAL_AUDIO_LABEL.to_string()]
 }
 
 fn default_episode_gb() -> f64 {
@@ -50,9 +55,6 @@ pub enum PreferNewer {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScoringConfig {
-    /// Remove releases not marked Dual Audio on releases.moe from results entirely
-    #[serde(default = "default_dual_audio_only")]
-    pub dual_audio_only: bool,
     /// Remove season packs that are full remuxes from results entirely
     #[serde(default = "default_exclude_remuxes")]
     pub exclude_remuxes: bool,
@@ -65,19 +67,24 @@ pub struct ScoringConfig {
     /// Whether to mark a best release that is newer than the files Sonarr has
     #[serde(default)]
     pub prefer_newer: PreferNewer,
-    /// Weight for releases marked Best on releases.moe
+    /// Weight for releases marked Best on SeaDex
     #[serde(default = "default_best")]
     pub best: i32,
-    /// Weight for releases marked Dual Audio on releases.moe
+    /// Weight for releases marked Dual Audio on SeaDex
     #[serde(default)]
     pub dual_audio: i32,
     /// Applied to the size factor: `<0` favors smaller, `>0` larger, `0` ignores
     #[serde(default)]
     pub size_weight: i32,
-    /// Tags that remove a release from results entirely (exact releases.moe label)
+    /// Labels a release must all have to be returned (exact SeaDex label,
+    /// including `Best` and `Dual Audio`). Empty requires nothing.
+    #[serde(default = "default_require_tags")]
+    pub require_tags: Vec<String>,
+    /// Labels that remove a release from results entirely (exact SeaDex label,
+    /// including `Best` and `Dual Audio`)
     #[serde(default)]
     pub exclude_tags: Vec<String>,
-    /// Per-tag weights, keyed by the exact releases.moe tag label
+    /// Per-tag weights, keyed by the exact SeaDex tag label
     #[serde(default)]
     pub tags: HashMap<String, i32>,
 }
@@ -85,7 +92,6 @@ pub struct ScoringConfig {
 impl Default for ScoringConfig {
     fn default() -> Self {
         Self {
-            dual_audio_only: default_dual_audio_only(),
             exclude_remuxes: default_exclude_remuxes(),
             episode_gb: default_episode_gb(),
             oversize_weight: default_oversize_weight(),
@@ -93,6 +99,7 @@ impl Default for ScoringConfig {
             best: default_best(),
             dual_audio: 0,
             size_weight: 0,
+            require_tags: default_require_tags(),
             exclude_tags: Vec::new(),
             tags: HashMap::new(),
         }
@@ -115,14 +122,17 @@ impl ScoringConfig {
         }
     }
 
-    /// Whether a release should be removed from results based on its audio, size or tags.
-    pub fn is_excluded(&self, release: &Torrent) -> bool {
-        (self.dual_audio_only && !release.dual_audio)
-            || (self.exclude_remuxes && release.is_remux)
-            || self
+    /// Whether a release has every required label and none of the excluded ones,
+    /// and isn't an unwanted remux.
+    pub fn is_allowed(&self, release: &Torrent) -> bool {
+        self.require_tags
+            .iter()
+            .all(|label| has_label(release, label))
+            && !(self.exclude_remuxes && release.is_remux)
+            && !self
                 .exclude_tags
                 .iter()
-                .any(|excluded| release.tags.contains(excluded))
+                .any(|label| has_label(release, label))
     }
 
     /// Points lost for the part of a season pack's episode size over the limit.
@@ -177,6 +187,16 @@ impl ScoringConfig {
     }
 }
 
+/// Whether a release carries `label`, either as a tag or as one of the labels
+/// SeaDex stores in its own field.
+fn has_label(release: &Torrent, label: &str) -> bool {
+    match label {
+        BEST_LABEL => release.is_best,
+        DUAL_AUDIO_LABEL => release.dual_audio,
+        _ => release.tags.iter().any(|tag| tag == label),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -202,12 +222,20 @@ mod tests {
         }
     }
 
+    fn tagged(tags: &[&str]) -> Torrent {
+        Torrent {
+            tags: tags.iter().map(|tag| tag.to_string()).collect(),
+            ..torrent("tagged", 100)
+        }
+    }
+
     #[test]
     fn parses_table() {
         let toml = r#"
             best = 100
             dual_audio = 50
             size_weight = 30
+            require_tags = ["Dual Audio"]
             exclude_tags = ["Deband Required"]
 
             [tags]
@@ -219,6 +247,7 @@ mod tests {
         assert_eq!(scoring.best, 100);
         assert_eq!(scoring.dual_audio, 50);
         assert_eq!(scoring.size_weight, 30);
+        assert_eq!(scoring.require_tags, vec!["Dual Audio".to_string()]);
         assert_eq!(scoring.exclude_tags, vec!["Deband Required".to_string()]);
         assert_eq!(scoring.tags.get("HDR"), Some(&20));
         assert_eq!(scoring.tags.get("VFR"), Some(&-10));
@@ -229,6 +258,7 @@ mod tests {
         let scoring: ScoringConfig = toml::from_str("best = 100\n").unwrap();
         assert_eq!(scoring.best, 100);
         assert_eq!(scoring.dual_audio, 0);
+        assert_eq!(scoring.require_tags, vec!["Dual Audio".to_string()]);
         assert!(scoring.exclude_tags.is_empty());
         assert!(scoring.tags.is_empty());
     }
@@ -281,17 +311,76 @@ mod tests {
     #[test]
     fn exclude_matches_exact_tag() {
         let scoring = ScoringConfig {
+            require_tags: Vec::new(),
             exclude_tags: vec!["Deband Required".to_string()],
             ..Default::default()
         };
-        let tagged = |tags: &[&str]| Torrent {
-            dual_audio: true,
-            tags: tags.iter().map(|tag| tag.to_string()).collect(),
-            ..torrent("a", 100)
+        assert!(!scoring.is_allowed(&tagged(&["Deband Required"])));
+        assert!(scoring.is_allowed(&tagged(&["HDR"])));
+        assert!(scoring.is_allowed(&tagged(&[])));
+    }
+
+    #[test]
+    fn exclude_accepts_dual_audio() {
+        let scoring = ScoringConfig {
+            require_tags: Vec::new(),
+            exclude_tags: vec!["Dual Audio".to_string()],
+            ..Default::default()
         };
-        assert!(scoring.is_excluded(&tagged(&["Deband Required"])));
-        assert!(!scoring.is_excluded(&tagged(&["HDR"])));
-        assert!(!scoring.is_excluded(&tagged(&[])));
+        let mut dual = tagged(&[]);
+        dual.dual_audio = true;
+
+        assert!(!scoring.is_allowed(&dual));
+        assert!(scoring.is_allowed(&tagged(&[])));
+    }
+
+    #[test]
+    fn require_dual_audio_drops_everything_else() {
+        let scoring = ScoringConfig {
+            require_tags: vec!["Dual Audio".to_string()],
+            ..Default::default()
+        };
+        let mut dual = tagged(&[]);
+        dual.dual_audio = true;
+        let mut best = tagged(&[]);
+        best.is_best = true;
+
+        assert!(scoring.is_allowed(&dual));
+        assert!(!scoring.is_allowed(&best));
+    }
+
+    #[test]
+    fn require_needs_every_label() {
+        let scoring = ScoringConfig {
+            require_tags: vec![
+                "Dual Audio".to_string(),
+                "Best".to_string(),
+                "HDR".to_string(),
+            ],
+            ..Default::default()
+        };
+        let mut release = tagged(&["HDR"]);
+        release.dual_audio = true;
+        assert!(!scoring.is_allowed(&release));
+
+        release.is_best = true;
+        assert!(scoring.is_allowed(&release));
+
+        release.tags.clear();
+        assert!(!scoring.is_allowed(&release));
+    }
+
+    #[test]
+    fn exclude_wins_over_require() {
+        let scoring = ScoringConfig {
+            require_tags: vec!["Dual Audio".to_string()],
+            exclude_tags: vec!["Broken".to_string()],
+            ..Default::default()
+        };
+        let mut release = tagged(&["Broken"]);
+        release.dual_audio = true;
+
+        assert!(!scoring.is_allowed(&release));
     }
 
     #[test]
@@ -308,16 +397,16 @@ mod tests {
         // Configs written for upstream Seadexerr don't mention the option.
         for toml in ["", "best = 100\ndual_audio = 500\n"] {
             let scoring: ScoringConfig = toml::from_str(toml).unwrap();
-            assert!(!scoring.is_excluded(&dual));
-            assert!(scoring.is_excluded(&japanese_best));
+            assert!(scoring.is_allowed(&dual));
+            assert!(!scoring.is_allowed(&japanese_best));
         }
-        assert!(ScoringConfig::default().is_excluded(&japanese_best));
+        assert!(!ScoringConfig::default().is_allowed(&japanese_best));
     }
 
     #[test]
-    fn dual_audio_only_can_be_disabled() {
-        let scoring: ScoringConfig = toml::from_str("dual_audio_only = false\n").unwrap();
-        assert!(!scoring.is_excluded(&torrent("japanese", 100)));
+    fn dual_audio_requirement_can_be_disabled() {
+        let scoring: ScoringConfig = toml::from_str("require_tags = []\n").unwrap();
+        assert!(scoring.is_allowed(&torrent("japanese", 100)));
     }
 
     #[test]
@@ -354,9 +443,9 @@ mod tests {
             is_remux: true,
             ..torrent("remux", 100)
         };
-        assert!(ScoringConfig::default().is_excluded(&remux));
+        assert!(!ScoringConfig::default().is_allowed(&remux));
         let scoring: ScoringConfig = toml::from_str("exclude_remuxes = false").unwrap();
-        assert!(!scoring.is_excluded(&remux));
+        assert!(scoring.is_allowed(&remux));
     }
 
     #[test]

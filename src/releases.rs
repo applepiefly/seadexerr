@@ -9,7 +9,7 @@ use tracing::trace;
 
 use crate::ids::AniListId;
 
-const RELEASES_BASE_URL: &str = "https://releases.moe/api/";
+const RELEASES_BASE_URL: &str = "https://seadex.moe/api/";
 const PAGE_SIZE: usize = 100;
 
 #[derive(Debug, Clone)]
@@ -45,7 +45,7 @@ impl ReleasesClient {
         trace!(
             %anilist_id,
             total = torrents.len(),
-            "constructed torrent results from releases.moe entries"
+            "constructed torrent results from SeaDex entries"
         );
 
         Ok(torrents)
@@ -63,13 +63,13 @@ impl ReleasesClient {
         trace!(
             feed = "recent-public",
             returned = torrents.len(),
-            "releases.moe entries response received"
+            "SeaDex entries response received"
         );
 
         Ok(torrents)
     }
 
-    /// Whether any releases.moe entry lists a torrent with this info hash.
+    /// Whether any SeaDex entry lists a torrent with this info hash.
     pub async fn is_listed(&self, info_hash: &str) -> Result<bool, ReleasesError> {
         if !info_hash.chars().all(|ch| ch.is_ascii_hexdigit()) {
             return Ok(false);
@@ -224,7 +224,7 @@ pub struct Torrent {
     pub source_url: String,
     pub info_hash: Option<String>,
     pub published: Option<OffsetDateTime>,
-    /// When the release was added to releases.moe. Unlike `published`, edits don't change it.
+    /// When the release was added to SeaDex. Unlike `published`, edits don't change it.
     pub created: Option<OffsetDateTime>,
     /// Number of full-length files: one for a movie (plus any extras), several
     /// for a batch of episodes or movies.
@@ -378,7 +378,7 @@ pub enum Tracker {
 }
 
 impl Tracker {
-    /// Maps a releases.moe `tracker` value to a known tracker, or `None` if unsupported.
+    /// Maps a SeaDex `tracker` value to a known tracker, or `None` if unsupported.
     fn from_name(name: &str) -> Option<Self> {
         match name {
             "Nyaa" => Some(Tracker::Nyaa),
@@ -436,11 +436,11 @@ fn extract_id<'a>(url: &'a str, needle: &str) -> Option<&'a str> {
 
 #[derive(Debug, Error)]
 pub enum ReleasesError {
-    #[error("failed to build releases.moe request url")]
+    #[error("failed to build SeaDex request url")]
     Url(#[from] url::ParseError),
-    #[error("HTTP error when querying releases.moe")]
+    #[error("HTTP error when querying SeaDex")]
     Http(#[from] reqwest::Error),
-    #[error("failed to deserialise releases.moe response payload")]
+    #[error("failed to deserialise SeaDex response payload")]
     Deserialisation(#[from] serde_json::Error),
 }
 

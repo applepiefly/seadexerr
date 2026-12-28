@@ -1,5 +1,5 @@
 //! Finds releases that should replace what Sonarr already has: a new best on
-//! releases.moe that is newer than the release the current files came from.
+//! SeaDex that is newer than the release the current files came from.
 
 use std::collections::HashSet;
 
@@ -30,7 +30,7 @@ pub struct Grab {
     pub from_seadexerr: bool,
 }
 
-/// The id of the release in `packs`, one releases.moe entry's season packs, that
+/// The id of the release in `packs`, one SeaDex entry's season packs, that
 /// should be marked as newer than the files Sonarr has, if any.
 pub async fn find(
     sonarr: &SonarrClient,
@@ -101,7 +101,7 @@ async fn is_newer(
 fn candidate<'a>(releases: &'a [Torrent], scoring: &ScoringConfig) -> Option<&'a Torrent> {
     let allowed: Vec<Torrent> = releases
         .iter()
-        .filter(|release| !scoring.is_excluded(release))
+        .filter(|release| scoring.is_allowed(release))
         .cloned()
         .collect();
     let id = allowed
@@ -115,10 +115,10 @@ fn candidate<'a>(releases: &'a [Torrent], scoring: &ScoringConfig) -> Option<&'a
 }
 
 /// Whether `pick` is newer than the release behind every file in the season.
-/// `releases` is the full releases.moe entry, excluded releases included.
+/// `releases` is the full SeaDex entry, excluded releases included.
 ///
 /// Returns the info hashes that must be confirmed as no longer listed on
-/// releases.moe, or `None` if the files should be left alone. Any file of
+/// SeaDex, or `None` if the files should be left alone. Any file of
 /// unknown or non-SeaDex origin rules the season out, since Sonarr can accept a
 /// season pack when only some of its episodes are upgrades. So does a file from a
 /// release that is still an acceptable Best.
@@ -152,7 +152,7 @@ fn replaces(
         });
         let older = match listed {
             Some(release) => {
-                let current = release.is_best && !scoring.is_excluded(release);
+                let current = release.is_best && scoring.is_allowed(release);
                 !current && release.id != pick.id && release.created? < created
             }
             None => {

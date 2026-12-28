@@ -8,10 +8,6 @@
 # matches. The highest scorer(s) win. Weights are integers and may be negative.
 # Unlisted tags score 0.
 
-# Only return releases marked Dual Audio on releases.moe. On by default in this
-# fork. Set to false to get Japanese-only releases too, like upstream Seadexerr.
-dual_audio_only = true
-
 # Season packs only. Drop full remuxes: packs labelled as one with episodes over
 # 4 GB, unlabelled packs over 6 GB that don't look like encodes, and anything
 # over 10 GB per episode. On by default in this fork.
@@ -32,8 +28,8 @@ oversize_weight = 75
 prefer_newer = "off"
 
 # Category weights
-best = 100          # release marked "Best" on releases.moe
-dual_audio = 50     # release marked Dual Audio (no effect while dual_audio_only is on)
+best = 100          # release marked "Best" on SeaDex
+dual_audio = 50     # release marked Dual Audio
 
 # Size axis. The release size is normalized across the candidates to [0, 1]
 # (smallest = 0.0, largest = 1.0) and multiplied by this weight.
@@ -44,10 +40,17 @@ dual_audio = 50     # release marked Dual Audio (no effect while dual_audio_only
 #   0    ignores size entirely
 size_weight = -30
 
-# Tags removed from results entirely. Match the exact releases.moe label.
+# Labels a release must have to be returned at all. It needs every label listed.
+# Match the exact SeaDex tag, or use "Dual Audio" or "Best".
+# ["Dual Audio"] returns only dual audio releases, so an entry without one
+# returns nothing. That is the default in this fork; use [] to require nothing.
+require_tags = ["Dual Audio"]
+
+# Labels that remove a release from results entirely. Accepts the same labels as
+# require_tags, and wins if a release matches both.
 exclude_tags = ["Deband Required"]
 
-# Per-tag weights, uses the exact releases.moe tag label.
+# Per-tag weights, uses the exact SeaDex tag label.
 [tags]
 "HDR"                = 20
 "Dolby Vision"       = 20
