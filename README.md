@@ -108,8 +108,6 @@ one your files came from, once that one is no longer marked Best. Then, in Sonar
    condition of `\bSeaDexNewer\b`
 2. In your profile, give it a score of 1000
 3. Raise **Upgrade Until Custom Format Score** to your Seadex score plus 1000
-4. Set **Minimum Custom Format Score Increment** to 500, so smaller bonuses don't
-   cause upgrades
 
 Imported files don't keep the marker, so the next new best can replace them too.
 Seasons with any file that didn't come from Seadex are left alone. Use
