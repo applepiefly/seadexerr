@@ -1,0 +1,274 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<meta name="referrer" content="no-referrer">
+<title>Anime on SeaDex</title>
+<style>
+:root{
+  color-scheme:light dark;
+  --bg:light-dark(#fff,#141414);
+  --raise:light-dark(#f1f1f0,#212121);
+  --line:light-dark(#dcdcda,#343434);
+  --ink:light-dark(#161616,#f3f3f1);
+  --soft:light-dark(#5c5c5a,#a6a6a3);
+  --best:light-dark(#0b7a6f,#3fc7b7);
+  --other:light-dark(#2c62c9,#82aaf7);
+  --swap:light-dark(#a85b00,#f3ac4b);
+  --none:light-dark(#b9b9b6,#5a5a58);
+}
+*{box-sizing:border-box;min-width:0}
+[hidden]{display:none!important}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+a{color:inherit;text-underline-offset:3px}
+button,input{font:inherit;color:inherit}
+:focus-visible{outline:2px solid var(--other);outline-offset:2px}
+main{max-width:1500px;margin:auto;padding:24px max(16px,env(safe-area-inset-right)) 64px max(16px,env(safe-area-inset-left))}
+h1{margin:0;font-size:28px;line-height:1.15;font-weight:700}
+h2{margin:0;font-size:26px;line-height:1.15;font-weight:700}
+h3{margin:0;font-size:19px;line-height:1.25;font-weight:650}
+p{margin:0}
+.soft{color:var(--soft)}
+img{display:block;width:100%;aspect-ratio:2/3;object-fit:cover;background:var(--raise);border-radius:6px}
+
+.tools{display:flex;flex-wrap:wrap;gap:12px 20px;align-items:center;margin:16px 0 24px}
+.filters{display:flex;gap:8px;overflow-x:auto;margin-inline:-16px;padding:3px 16px;scrollbar-width:none}
+.filters button{flex:none;min-height:40px;padding:0 14px;border:1px solid var(--line);border-radius:20px;background:none;cursor:pointer}
+.filters button[aria-pressed=true]{background:var(--ink);border-color:var(--ink);color:var(--bg)}
+.filters span{opacity:.65;margin-left:6px;font-variant-numeric:tabular-nums}
+#search{flex:1 1 200px;max-width:320px;min-height:40px;padding:0 14px;border:1px solid var(--line);border-radius:8px;background:none}
+
+#grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:24px 16px;margin:0;padding:0;list-style:none}
+#grid a{display:block;text-decoration:none}
+#grid a:hover .name{text-decoration:underline}
+.name{margin-top:8px;font-weight:600;line-height:1.25;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.line{font-size:14px;color:var(--soft)}
+.bar{display:flex;gap:3px;margin-top:8px}
+.bar i{flex:1;height:5px;border-radius:3px;background:var(--none)}
+.bar .best,.bar .other,.dot.on{background:var(--best)}.bar .swap,.dot.swap{background:var(--swap)}
+.bar .get,.bar .empty,.dot.get{background:none;box-shadow:inset 0 0 0 1.5px var(--none)}
+.bar .get,.dot.get{box-shadow:inset 0 0 0 1.5px var(--swap)}
+.dot{display:inline-block;width:9px;height:9px;margin-right:8px;border-radius:50%;background:var(--none)}
+
+.back{display:inline-flex;align-items:center;min-height:44px;margin:-10px 0 6px;color:var(--soft);text-decoration:none}
+.top{display:flex;gap:20px;align-items:end;margin-bottom:28px}
+.top img{flex:none;width:150px}
+.season{display:grid;grid-template-columns:120px 1fr;grid-template-rows:auto 1fr;gap:4px 20px;padding:24px 0;border-top:1px solid var(--line)}
+.season>img{grid-row:span 2}
+.season>div{max-width:900px}
+.state{margin-top:2px;font-weight:600}
+.state.best{color:var(--best)}.state.other{color:var(--other)}.state.swap,.state.get{color:var(--swap)}.state.none,.state.empty{color:var(--soft)}
+.part{margin:18px 0 0;font-size:15px;font-weight:600}
+.releases{margin:12px 0 0;padding:0;list-style:none}
+.releases li{display:grid;grid-template-columns:1fr auto;gap:2px 16px;padding:10px 0;border-top:1px solid var(--line)}
+.releases li:first-child{border-top:0}
+.group{font-weight:600;overflow-wrap:anywhere}
+.mark{font-weight:600;font-size:14px;margin-left:8px;white-space:nowrap}
+.mark.have{color:var(--best)}.mark.pick{color:var(--swap)}
+.size{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+.facts{font-size:14px;color:var(--soft)}
+.links{text-align:right;font-size:14px;white-space:nowrap}
+.links a{display:inline-block;padding:6px 0 6px 12px;margin:-6px 0}
+.out .group,.out .size{color:var(--soft);font-weight:400}
+details{margin-top:8px;font-size:14px}
+summary{cursor:pointer;color:var(--soft);padding:6px 0}
+details p{white-space:pre-wrap;overflow-wrap:anywhere;max-width:70ch}
+#status{padding:48px 0;color:var(--soft)}
+@media(max-width:600px){
+  main{padding-top:18px}
+  #grid{grid-template-columns:repeat(auto-fill,minmax(100px,1fr));gap:20px 12px}
+  .name{font-size:14px}.line{font-size:13px}
+  #search{max-width:none;flex-basis:100%;order:-1;min-height:44px}
+  .filters{max-width:calc(100% + 32px)}
+  .top{gap:16px}.top img{width:104px}
+  h2{font-size:22px}
+  .season{grid-template-columns:72px 1fr;gap:10px 14px;padding:20px 0}
+  .season>img{grid-row:auto}
+  .season .full{grid-column:1/-1}
+}
+</style>
+</head>
+<body>
+<main>
+  <section id="list">
+    <h1>Anime on SeaDex</h1>
+    <div class="tools">
+      <div class="filters" id="filters" role="group" aria-label="Filter shows" hidden></div>
+      <input id="search" type="search" placeholder="Search" aria-label="Search shows" autocomplete="off" hidden>
+    </div>
+    <p id="status" role="status">Loading your shows. The first time can take a minute.</p>
+    <ul id="grid"></ul>
+  </section>
+  <section id="show" hidden></section>
+</main>
+<script>
+{
+  const $ = id => document.getElementById(id);
+  // Text is always set as text, never as markup.
+  const el = (tag, props = {}, ...children) => {
+    const node = Object.assign(document.createElement(tag), props);
+    node.append(...children.filter(child => child != null && child !== ''));
+    return node;
+  };
+  const link = (url, text) => {
+    const safe = /^https?:\/\//.test(url);
+    return safe ? el('a', { href: url, target: '_blank', rel: 'noopener noreferrer' }, text) : el('span', {}, text);
+  };
+  const gb = bytes => {
+    const value = bytes / 1e9;
+    return value >= 1000 ? (value / 1000).toFixed(1) + ' TB' : value.toFixed(value < 10 ? 1 : 0) + ' GB';
+  };
+  const plural = (count, word) => `${count} ${word}${count === 1 ? '' : 's'}`;
+
+  const STATES = {
+    best: 'On the SeaDex best release',
+    other: 'On a SeaDex release',
+    swap: 'A SeaDex release is available',
+    none: 'No SeaDex release fits your rules',
+    get: 'Not downloaded, but on SeaDex',
+    empty: 'Not downloaded',
+  };
+  const stateOf = season => {
+    const pick = season.entries.some(entry => entry.releases.some(release => release.pick));
+    if (!season.files) return pick ? 'get' : 'empty';
+    if (season.fromBest === season.files) return 'best';
+    if (season.fromSeadex === season.files) return 'other';
+    return pick ? 'swap' : 'none';
+  };
+  const FILTERS = [
+    ['all', 'All', () => true],
+    ['on', 'On SeaDex', show => show.owned.length && show.owned.every(s => s.state === 'best' || s.state === 'other')],
+    ['swap', 'Can switch', show => show.owned.some(s => s.state === 'swap')],
+    ['get', 'Can download', show => show.seasons.some(s => s.state === 'get')],
+    ['none', 'No SeaDex release', show => show.owned.some(s => s.state === 'none')],
+  ];
+
+  let shows = [];
+  let filter = 'all';
+  let scroll = 0;
+
+  const poster = (src, alt) => el('img', { src, alt, loading: 'lazy', decoding: 'async' });
+
+  const card = show => {
+    const on = show.owned.filter(s => s.state === 'best' || s.state === 'other').length;
+    const line = !show.owned.length ? 'Not downloaded'
+      : show.owned.length === 1 ? (on ? 'On SeaDex' : 'Not on SeaDex')
+      : `${on} of ${show.owned.length} on SeaDex`;
+    const bar = el('div', { className: 'bar' });
+    bar.setAttribute('aria-hidden', 'true');
+    for (const season of show.seasons) bar.append(el('i', { className: season.state }));
+    return el('li', {}, el('a', { href: `#${show.tvdbId}` },
+      poster(show.poster, ''), bar,
+      el('div', { className: 'name' }, show.title),
+      el('div', { className: 'line' }, line)));
+  };
+
+  const cards = new Map();
+  const drawList = () => {
+    const words = $('search').value.trim().toLowerCase();
+    const matches = FILTERS.find(([id]) => id === filter)[2];
+    const visible = shows.filter(show => matches(show) && show.title.toLowerCase().includes(words));
+    $('grid').replaceChildren(...visible.map(show => {
+      if (!cards.has(show)) cards.set(show, card(show));
+      return cards.get(show);
+    }));
+    $('status').hidden = visible.length > 0;
+    $('status').textContent = shows.length ? 'No shows match.' : 'Sonarr has no anime yet.';
+    $('filters').replaceChildren(...FILTERS.map(([id, name, test]) => {
+      const button = el('button', { type: 'button', id: `filter-${id}`, onclick: () => { filter = id; drawList(); $(`filter-${id}`).focus(); } },
+        id === 'all' ? '' : el('i', { className: `dot ${id}` }), name, el('span', {}, String(shows.filter(test).length)));
+      button.setAttribute('aria-pressed', String(id === filter));
+      return button;
+    }));
+  };
+
+  const releaseRow = (release, season) => {
+    const facts = [
+      release.best ? 'Best' : 'Alternative',
+      release.dualAudio ? 'Dual audio' : 'Japanese only',
+      release.remux && 'Full remux',
+      ...release.tags,
+    ].filter(Boolean);
+    const onlyOn = release.rejection && release.rejection.startsWith('Only on') && release.rejection;
+    if (onlyOn) facts.push(onlyOn);
+    if (release.torrents > 1) facts.push(`${release.torrents} separate torrents`);
+    const have = release.files > 0;
+    const mark = have ? (release.files === season.files ? 'You have this' : `You have ${plural(release.files, 'episode')}`)
+      : release.pick ? 'First choice' : '';
+    return el('li', { className: release.rejection && !have ? 'out' : '' },
+      el('div', {}, el('span', { className: 'group' }, release.group || 'Unknown group'),
+        mark && el('span', { className: `mark ${have ? 'have' : 'pick'}` }, mark)),
+      el('div', { className: 'size' }, gb(release.size)),
+      el('div', { className: 'facts' }, [...facts, `${gb(release.episodeSize)} per episode`].join(', ')),
+      el('div', { className: 'links' }, ...(release.torrents > 1 ? [] : release.links.map(item => link(item.url, item.name)))));
+  };
+
+  const seasonView = season => {
+    const have = season.files
+      ? [season.groups.slice(0, 3).join(', ') || 'Unknown group',
+         season.files === season.episodes ? plural(season.files, 'episode') : `${season.files} of ${plural(season.episodes, 'episode')}`,
+         gb(season.size)].join(', ')
+      : plural(season.episodes, 'episode');
+    const head = el('div', {},
+      el('h3', {}, `Season ${season.number}`),
+      el('p', { className: `state ${season.state}` }, STATES[season.state]),
+      el('p', { className: 'soft' }, have, season.monitored ? '' : ', not monitored'));
+    const body = el('div', { className: 'full' });
+    if (!season.entries.length) body.append(el('p', { className: 'facts' }, 'SeaDex has no entry for this season.'));
+    season.entries.forEach((entry, index) => {
+      if (season.entries.length > 1) body.append(el('p', { className: 'part' }, `SeaDex entry ${index + 1} of ${season.entries.length}`));
+      body.append(el('ul', { className: 'releases' }, ...entry.releases.map(release => releaseRow(release, season))));
+      const notes = el('details', {}, el('summary', {}, 'SeaDex notes'),
+        entry.notes ? el('p', {}, entry.notes) : '',
+        el('p', {}, link(`https://releases.moe/${entry.anilistId}/`, 'Open on SeaDex')));
+      body.append(notes);
+    });
+    return el('article', { className: 'season' }, poster(season.poster, ''), head, body);
+  };
+
+  const route = () => {
+    const show = shows.find(item => String(item.tvdbId) === location.hash.slice(1));
+    if (show) {
+      if (!$('list').hidden) scroll = window.scrollY;
+      $('show').replaceChildren(
+        el('a', { className: 'back', href: '#' }, '← All shows'),
+        el('div', { className: 'top' }, poster(show.poster, ''), el('div', {},
+          el('h2', {}, show.title),
+          el('p', { className: 'soft' }, [show.year || '', plural(show.seasons.length, 'season'), gb(show.seasons.reduce((sum, s) => sum + s.size, 0))].filter(Boolean).join(', ')))),
+        ...show.seasons.map(seasonView));
+    }
+    $('list').hidden = !!show;
+    $('show').hidden = !show;
+    document.title = show ? show.title : 'Anime on SeaDex';
+    window.scrollTo(0, show ? 0 : scroll);
+  };
+
+  const load = async () => {
+    try {
+      const response = await fetch('library');
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error);
+      shows = data.shows;
+      for (const show of shows) {
+        for (const season of show.seasons) season.state = stateOf(season);
+        show.owned = show.seasons.filter(season => season.files);
+      }
+      $('filters').hidden = $('search').hidden = !shows.length;
+      drawList();
+      route();
+    } catch (error) {
+      $('status').textContent = `${error.message || 'Something went wrong'}. Reload the page to try again.`;
+    }
+  };
+
+  $('search').addEventListener('input', drawList);
+  window.addEventListener('hashchange', route);
+  history.scrollRestoration = 'manual';
+  load();
+}
+</script>
+</body>
+</html>

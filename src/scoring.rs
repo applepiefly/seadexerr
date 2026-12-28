@@ -125,14 +125,25 @@ impl ScoringConfig {
     /// Whether a release has every required label and none of the excluded ones,
     /// and isn't an unwanted remux.
     pub fn is_allowed(&self, release: &Torrent) -> bool {
-        self.require_tags
+        self.rejection(release).is_none()
+    }
+
+    /// Why a release isn't allowed, or `None` if it is.
+    pub fn rejection(&self, release: &Torrent) -> Option<String> {
+        if let Some(label) = self
+            .require_tags
             .iter()
-            .all(|label| has_label(release, label))
-            && !(self.exclude_remuxes && release.is_remux)
-            && !self
-                .exclude_tags
-                .iter()
-                .any(|label| has_label(release, label))
+            .find(|label| !has_label(release, label))
+        {
+            return Some(format!("Not {label}"));
+        }
+        if self.exclude_remuxes && release.is_remux {
+            return Some("Full remux".to_string());
+        }
+        self.exclude_tags
+            .iter()
+            .find(|label| has_label(release, label))
+            .cloned()
     }
 
     /// Points lost for the part of a season pack's episode size over the limit.

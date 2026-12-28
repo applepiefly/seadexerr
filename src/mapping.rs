@@ -443,6 +443,20 @@ impl PlexAniBridgeMappings {
         Ok(None)
     }
 
+    /// Every AniList entry mapped to a series, with the season each belongs to.
+    /// A season split into parts on AniList has several.
+    pub async fn resolve_seasons(&self, tvdb_id: TvdbId) -> Result<Vec<(u32, AniListId)>> {
+        let mappings = self.index().await?;
+        let mut seasons = Vec::new();
+        for entry in mappings.tvdb_to_entries.get(&tvdb_id).into_iter().flatten() {
+            let season = (entry.season, entry.anilist_id);
+            if !seasons.contains(&season) {
+                seasons.push(season);
+            }
+        }
+        Ok(seasons)
+    }
+
     pub async fn resolve_anilist_id_for_tmdb(&self, tmdb_id: TmdbId) -> Result<Option<AniListId>> {
         let mappings = self.index().await?;
         if let Some(anilist_id) = mappings.tmdb_to_anilist.get(&tmdb_id) {

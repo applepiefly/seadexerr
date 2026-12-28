@@ -84,6 +84,31 @@ impl ReleasesClient {
         Ok(!payload.items.is_empty())
     }
 
+    /// The SeaDex entries for these AniList ids, with every release on them,
+    /// including ones [`Self::search_torrents`] leaves out.
+    pub async fn entries(&self, anilist_ids: &[AniListId]) -> Result<Vec<Entry>, ReleasesError> {
+        const CHUNK_SIZE: usize = 40;
+
+        let mut entries = Vec::new();
+        for chunk in anilist_ids.chunks(CHUNK_SIZE) {
+            let filter = chunk
+                .iter()
+                .map(|id| format!("alID={id}"))
+                .collect::<Vec<_>>()
+                .join(" || ");
+            let payload = self
+                .fetch_entries_with(|params| params.push(("filter".to_string(), filter)))
+                .await?;
+            entries.extend(
+                payload
+                    .items
+                    .into_iter()
+                    .filter_map(|record| Entry::from_record(record, self.ab_passkey.as_deref())),
+            );
+        }
+        Ok(entries)
+    }
+
     async fn fetch_entries_with<F>(&self, configure: F) -> Result<EntriesResponse, ReleasesError>
     where
         F: FnOnce(&mut Vec<(String, String)>),
@@ -122,17 +147,7 @@ impl ReleasesClient {
                     expand.trs.into_iter().map(move |record| (al_id, record))
                 })
             })
-            .filter_map(|(al_id, record)| {
-                let tracker = Tracker::from_name(&record.tracker)?;
-                if !tracker.is_enabled(ab_passkey) {
-                    return None;
-                }
-                if record.tags.iter().any(|tag| tag == "Incomplete") {
-                    return None;
-                }
-                let download_url = tracker.download_url(&record.url, ab_passkey)?;
-                Some(Torrent::from_record(record, al_id, tracker, download_url))
-            })
+            .filter_map(|(al_id, record)| Torrent::from_listing(record, al_id, ab_passkey))
             .collect()
     }
 
@@ -208,6 +223,10 @@ struct EntriesResponse {
 struct EntryRecord {
     #[serde(rename = "alID")]
     al_id: Option<AniListId>,
+    #[serde(default)]
+    notes: String,
+    #[serde(default)]
+    incomplete: bool,
     expand: Option<EntryExpand>,
 }
 
@@ -215,6 +234,71 @@ struct EntryRecord {
 struct EntryExpand {
     #[serde(default)]
     trs: Vec<TorrentRecord>,
+}
+
+/// Everything SeaDex says about one AniList entry.
+#[derive(Debug, Clone)]
+pub struct Entry {
+    pub anilist_id: AniListId,
+    pub notes: String,
+    pub incomplete: bool,
+    pub listings: Vec<Listing>,
+}
+
+/// A torrent on a SeaDex entry, whether or not it can be offered.
+#[derive(Debug, Clone)]
+pub struct Listing {
+    pub release_group: String,
+    pub tracker: String,
+    pub url: String,
+    pub is_best: bool,
+    pub dual_audio: bool,
+    pub tags: Vec<String>,
+    pub size_bytes: u64,
+    pub episode_bytes: u64,
+    pub is_remux: bool,
+    /// Same as [`Torrent::feature_count`].
+    pub feature_count: usize,
+    pub file_sizes: HashSet<u64>,
+    /// `None` if it is incomplete or on a tracker that isn't set up.
+    pub torrent: Option<Torrent>,
+}
+
+impl Entry {
+    fn from_record(record: EntryRecord, ab_passkey: Option<&str>) -> Option<Self> {
+        let anilist_id = record.al_id?;
+        let listings = record
+            .expand
+            .into_iter()
+            .flat_map(|expand| expand.trs)
+            .map(|record| {
+                let episode_bytes = episode_size(&record.files);
+                Listing {
+                    release_group: record.release_group.clone(),
+                    url: match Tracker::from_name(&record.tracker) {
+                        Some(tracker) => tracker.absolute_source_url(&record.url),
+                        None => record.url.clone(),
+                    },
+                    tracker: record.tracker.clone(),
+                    is_best: record.is_best,
+                    dual_audio: record.dual_audio,
+                    tags: record.tags.clone(),
+                    size_bytes: record.files.iter().map(|file| file.length).sum(),
+                    episode_bytes,
+                    is_remux: is_remux(&record.files, episode_bytes),
+                    feature_count: count_features(&record.files),
+                    file_sizes: record.files.iter().map(|file| file.length).collect(),
+                    torrent: Torrent::from_listing(record, Some(anilist_id), ab_passkey),
+                }
+            })
+            .collect();
+        Some(Self {
+            anilist_id,
+            notes: record.notes,
+            incomplete: record.incomplete,
+            listings,
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -242,6 +326,23 @@ pub struct Torrent {
 }
 
 impl Torrent {
+    /// `None` if the torrent is incomplete or on a tracker that isn't set up.
+    fn from_listing(
+        record: TorrentRecord,
+        anilist_id: Option<AniListId>,
+        ab_passkey: Option<&str>,
+    ) -> Option<Self> {
+        let tracker = Tracker::from_name(&record.tracker)?;
+        if !tracker.is_enabled(ab_passkey) {
+            return None;
+        }
+        if record.tags.iter().any(|tag| tag == "Incomplete") {
+            return None;
+        }
+        let download_url = tracker.download_url(&record.url, ab_passkey)?;
+        Some(Self::from_record(record, anilist_id, tracker, download_url))
+    }
+
     fn from_record(
         record: TorrentRecord,
         anilist_id: Option<AniListId>,
@@ -280,6 +381,8 @@ struct TorrentRecord {
     id: String,
     #[serde(default)]
     url: String,
+    #[serde(rename = "releaseGroup", default)]
+    release_group: String,
     #[serde(rename = "infoHash")]
     info_hash: Option<String>,
     created: Option<String>,
@@ -330,31 +433,14 @@ fn episode_size(files: &[TorrentFile]) -> u64 {
 /// Labelled remuxes smaller than this per episode, e.g. from DVDs, aren't
 /// treated as remuxes.
 const MIN_REMUX_EPISODE_BYTES: u64 = 4_000_000_000;
-/// Remuxes run at about 7 GB per episode and few encodes pass 6 GB, so a larger
-/// release without an encoder in its name is most likely an unlabelled remux.
-const MIN_UNLABELLED_REMUX_EPISODE_BYTES: u64 = 6_000_000_000;
-/// Nothing this large per episode is worth keeping, whatever it is.
-const MAX_ENCODE_EPISODE_BYTES: u64 = 10_000_000_000;
-/// Found in the names of encodes, but not of remuxes.
-const ENCODE_MARKERS: [&str; 9] = [
-    "x264", "x265", "hevc", "h265", "h.265", "av1", "hi10", "10bit", "10-bit",
-];
-
-/// Whether a season pack is a full remux, going by its episode size and file
-/// names. A single feature is a movie, which this doesn't apply to.
+/// Whether a season pack is a full remux, going by its file names. A single
+/// feature is a movie, which this doesn't apply to.
 fn is_remux(files: &[TorrentFile], episode_bytes: u64) -> bool {
-    if count_features(files) < 2 || episode_bytes <= MIN_REMUX_EPISODE_BYTES {
-        return false;
-    }
-    let named = |markers: &[&str]| {
-        files.iter().any(|file| {
-            let name = file.name.to_lowercase();
-            markers.iter().any(|marker| name.contains(marker))
-        })
-    };
-    named(&["remux"])
-        || episode_bytes > MAX_ENCODE_EPISODE_BYTES
-        || (episode_bytes > MIN_UNLABELLED_REMUX_EPISODE_BYTES && !named(&ENCODE_MARKERS))
+    count_features(files) > 1
+        && episode_bytes > MIN_REMUX_EPISODE_BYTES
+        && files
+            .iter()
+            .any(|file| file.name.to_lowercase().contains("remux"))
 }
 
 fn parse_timestamp(value: &str) -> Option<OffsetDateTime> {
@@ -452,6 +538,7 @@ mod tests {
         TorrentRecord {
             id: id.to_string(),
             url: format!("https://nyaa.si/view/{id}"),
+            release_group: String::new(),
             info_hash: None,
             created: None,
             updated: None,
@@ -467,6 +554,7 @@ mod tests {
         TorrentRecord {
             id: id.to_string(),
             url: format!("/torrents.php?id={}&torrentid={}", id, torrentid),
+            release_group: String::new(),
             info_hash: None,
             created: None,
             updated: None,
@@ -488,6 +576,8 @@ mod tests {
     fn make_entry(al_id: Option<AniListId>, trs: Vec<TorrentRecord>) -> EntryRecord {
         EntryRecord {
             al_id,
+            notes: String::new(),
+            incomplete: false,
             expand: Some(EntryExpand { trs }),
         }
     }
@@ -598,15 +688,10 @@ mod tests {
             is_remux(&files, episode_size(&files))
         };
         assert!(remux(7.0, "Show.S01E01.1080p.BluRay.REMUX.AVC.FLAC.mkv"));
-        assert!(remux(7.0, "S01E01-Reincarnation, in Another World.mkv"));
-        assert!(remux(11.0, "[Group] Show - 01 [BD x264 1080p].mkv"));
 
         assert!(!remux(1.2, "Show.S01E01.480p.DVD.REMUX.mkv"));
         assert!(!remux(5.0, "[Group] Show - 01 (BD 1080p).mkv"));
-        assert!(!remux(
-            6.2,
-            "[Group] Show - S02E01 (BD 1080p HEVC Opus).mkv"
-        ));
+        assert!(!remux(11.0, "[Group] Show - 01 [BD x264 1080p].mkv"));
 
         let movie = [TorrentFile {
             length: 30_000_000_000,

@@ -31,6 +31,10 @@ struct EnvConfig {
     radarr_base_url: Url,
     ab_passkey: Option<String>,
     ab_passkey_file: Option<PathBuf>,
+    plex_token: Option<String>,
+    plex_token_file: Option<PathBuf>,
+    #[serde(default = "default_plex_url")]
+    plex_url: Url,
 }
 
 #[derive(Clone, Debug)]
@@ -41,6 +45,7 @@ pub struct AppConfig {
     pub radarr: Option<RadarrConfig>,
     pub scoring: ScoringConfig,
     pub ab_passkey: Option<String>,
+    pub plex: Option<PlexConfig>,
 }
 
 impl AppConfig {
@@ -65,11 +70,15 @@ impl TryFrom<EnvConfig> for AppConfig {
             radarr_base_url,
             ab_passkey,
             ab_passkey_file,
+            plex_token,
+            plex_token_file,
+            plex_url,
         } = env_config;
 
         let sonarr_api_key = resolve_secret("SONARR_API_KEY", sonarr_api_key, sonarr_api_key_file)?;
         let radarr_api_key = resolve_secret("RADARR_API_KEY", radarr_api_key, radarr_api_key_file)?;
         let ab_passkey = resolve_secret("AB_PASSKEY", ab_passkey, ab_passkey_file)?;
+        let plex_token = resolve_secret("PLEX_TOKEN", plex_token, plex_token_file)?;
 
         let listen_addr = SocketAddr::new(seadexerr_host, seadexerr_port);
 
@@ -96,6 +105,10 @@ impl TryFrom<EnvConfig> for AppConfig {
             radarr,
             scoring,
             ab_passkey,
+            plex: plex_token.map(|token| PlexConfig {
+                url: plex_url,
+                token,
+            }),
         })
     }
 }
@@ -110,6 +123,12 @@ pub struct SonarrConfig {
 pub struct RadarrConfig {
     pub url: Url,
     pub api_key: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct PlexConfig {
+    pub url: Url,
+    pub token: String,
 }
 
 /// Resolves a secret from either `NAME` or `NAME_FILE` (e.g. a Docker secret).
@@ -149,6 +168,10 @@ fn default_radarr_url() -> Url {
     Url::parse("http://localhost:7878/").expect("default Radarr url must be valid")
 }
 
+fn default_plex_url() -> Url {
+    Url::parse("http://localhost:32400/").expect("default Plex url must be valid")
+}
+
 pub fn default_data_path() -> PathBuf {
     PathBuf::from(DATA_PATH)
 }
@@ -172,6 +195,9 @@ mod tests {
             radarr_base_url: default_radarr_url(),
             ab_passkey: None,
             ab_passkey_file: None,
+            plex_token: None,
+            plex_token_file: None,
+            plex_url: default_plex_url(),
         }
     }
 

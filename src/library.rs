@@ -1,0 +1,674 @@
+//! A read-only page that shows the anime in Sonarr next to what SeaDex lists for it.
+
+use std::collections::{HashMap, HashSet, hash_map::DefaultHasher};
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use axum::{
+    Json, Router,
+    body::Bytes,
+    extract::{Path, State},
+    http::{HeaderValue, StatusCode, header},
+    response::{Html, IntoResponse, Response},
+    routing::get,
+};
+use serde::Serialize;
+use serde_json::json;
+use tokio::sync::{Mutex, RwLock, Semaphore};
+use tokio::task::JoinSet;
+use tracing::{info, warn};
+
+use crate::ids::{AniListId, TvdbId};
+use crate::plex::{PlexClient, Posters};
+use crate::releases::{Entry, Listing, Torrent};
+use crate::scoring::ScoringConfig;
+use crate::service::SearchService;
+use crate::sonarr::{Series, SeriesFile, SonarrClient};
+
+const PAGE: &str = include_str!("library.html");
+/// Series with this Sonarr tag are shown even if they aren't mapped to AniList.
+const ANIME_TAG: &str = "anime";
+/// How old the overview can get before opening the page updates it.
+const MAX_AGE: Duration = Duration::from_secs(10 * 60);
+const MAX_CONCURRENT_REQUESTS: usize = 6;
+const POSTER_WIDTH: u32 = 480;
+
+struct Library {
+    service: Arc<SearchService>,
+    plex: Option<PlexClient>,
+    current: RwLock<Option<Arc<Snapshot>>>,
+    /// Held while updating, so that only one update runs at a time.
+    update: Mutex<()>,
+}
+
+struct Snapshot {
+    created: Instant,
+    json: Bytes,
+    posters: Posters,
+    /// Sonarr's series ids, for shows without a poster in Plex.
+    series: HashMap<TvdbId, u32>,
+}
+
+pub fn router(service: Arc<SearchService>, plex: Option<PlexClient>) -> Router {
+    let library = Arc::new(Library {
+        service,
+        plex,
+        current: RwLock::new(None),
+        update: Mutex::new(()),
+    });
+    Router::new()
+        .route("/", get(page))
+        .route("/library", get(overview))
+        .route("/library/poster/{tvdb_id}/{season}", get(poster))
+        .with_state(library)
+}
+
+async fn page() -> impl IntoResponse {
+    ([(header::CACHE_CONTROL, "no-cache")], Html(PAGE))
+}
+
+async fn overview(State(library): State<Arc<Library>>) -> Response {
+    match library.snapshot().await {
+        Ok(snapshot) => (
+            [
+                (header::CONTENT_TYPE, "application/json"),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            snapshot.json.clone(),
+        )
+            .into_response(),
+        Err(error) => {
+            warn!(error = format!("{error:#}"), "failed to build the overview");
+            let body = json!({ "error": error.to_string() });
+            (StatusCode::BAD_GATEWAY, Json(body)).into_response()
+        }
+    }
+}
+
+/// Serves a season's poster, or the show's if `season` isn't a number.
+async fn poster(
+    State(library): State<Arc<Library>>,
+    Path((tvdb_id, season)): Path<(TvdbId, String)>,
+) -> Response {
+    match library.poster(tvdb_id, season.parse().ok()).await {
+        Ok(Some(image)) => image,
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Err(error) => {
+            warn!(%tvdb_id, season, error = format!("{error:#}"), "failed to load a poster");
+            StatusCode::BAD_GATEWAY.into_response()
+        }
+    }
+}
+
+impl Library {
+    /// The latest overview. An old one is returned as is and updated in the background.
+    async fn snapshot(self: &Arc<Self>) -> Result<Arc<Snapshot>> {
+        if let Some(snapshot) = self.current.read().await.clone() {
+            if snapshot.created.elapsed() > MAX_AGE {
+                let library = self.clone();
+                tokio::spawn(async move {
+                    let Ok(_updating) = library.update.try_lock() else {
+                        return;
+                    };
+                    if let Err(error) = library.refresh().await {
+                        warn!(
+                            error = format!("{error:#}"),
+                            "failed to update the overview"
+                        );
+                    }
+                });
+            }
+            return Ok(snapshot);
+        }
+
+        let _updating = self.update.lock().await;
+        if let Some(snapshot) = self.current.read().await.clone() {
+            return Ok(snapshot);
+        }
+        self.refresh().await
+    }
+
+    async fn refresh(&self) -> Result<Arc<Snapshot>> {
+        let snapshot = Arc::new(self.build().await?);
+        *self.current.write().await = Some(snapshot.clone());
+        Ok(snapshot)
+    }
+
+    async fn build(&self) -> Result<Snapshot> {
+        let started = Instant::now();
+        let sonarr = self
+            .service
+            .sonarr
+            .as_ref()
+            .context("This page needs Sonarr to be set up")?;
+
+        let anime_tag = sonarr
+            .tag_id(ANIME_TAG)
+            .await
+            .context("Couldn't reach Sonarr")?;
+        let mut library = Vec::new();
+        for series in sonarr.library().await.context("Couldn't reach Sonarr")? {
+            let seasons = self
+                .service
+                .mappings
+                .resolve_seasons(series.tvdb_id)
+                .await
+                .context("Couldn't read the AniList mappings")?;
+            let tagged = anime_tag.is_some_and(|tag| series.tags.contains(&tag));
+            if tagged || !seasons.is_empty() {
+                library.push((series, seasons));
+            }
+        }
+        library.sort_by(|(a, _), (b, _)| a.sort_title.cmp(&b.sort_title));
+
+        let anilist_ids: HashSet<AniListId> = library
+            .iter()
+            .flat_map(|(_, seasons)| seasons)
+            .filter(|(season, _)| *season > 0)
+            .map(|(_, anilist_id)| *anilist_id)
+            .collect();
+        let anilist_ids: Vec<AniListId> = anilist_ids.into_iter().collect();
+
+        let (files, entries, posters) = tokio::join!(
+            series_files(sonarr, library.iter().map(|(series, _)| series.id)),
+            self.service.releases.entries(&anilist_ids),
+            self.posters(),
+        );
+        let files = files.context("Couldn't read the episode files from Sonarr")?;
+        let entries: HashMap<AniListId, Entry> = entries
+            .context("Couldn't reach SeaDex")?
+            .into_iter()
+            .map(|entry| (entry.anilist_id, entry))
+            .collect();
+
+        let shows: Vec<ShowView> = library
+            .iter()
+            .map(|(series, seasons)| {
+                let files = files.get(&series.id).map_or(&[][..], Vec::as_slice);
+                let scoring = &self.service.config.scoring;
+                show_view(series, seasons, files, &entries, &posters, scoring)
+            })
+            .collect();
+        info!(
+            shows = shows.len(),
+            entries = entries.len(),
+            posters = posters.len(),
+            seconds = started.elapsed().as_secs(),
+            "updated the overview"
+        );
+
+        Ok(Snapshot {
+            created: Instant::now(),
+            json: serde_json::to_vec(&json!({ "shows": shows }))?.into(),
+            posters,
+            series: library
+                .iter()
+                .map(|(series, _)| (series.tvdb_id, series.id))
+                .collect(),
+        })
+    }
+
+    async fn posters(&self) -> Posters {
+        let Some(plex) = &self.plex else {
+            return Posters::new();
+        };
+        plex.posters().await.unwrap_or_else(|error| {
+            let error = format!("{:#}", anyhow::Error::from(error));
+            warn!(error, "failed to list Plex posters; using Sonarr's");
+            Posters::new()
+        })
+    }
+
+    async fn poster(
+        self: &Arc<Self>,
+        tvdb_id: TvdbId,
+        season: Option<u32>,
+    ) -> Result<Option<Response>> {
+        let snapshot = self.snapshot().await?;
+        let path = snapshot.posters.get(&(tvdb_id, season));
+
+        let response = if let (Some(plex), Some(path)) = (&self.plex, path) {
+            plex.poster(path, POSTER_WIDTH).await?
+        } else if let (Some(sonarr), Some(series_id)) =
+            (&self.service.sonarr, snapshot.series.get(&tvdb_id))
+        {
+            sonarr.poster(*series_id).await?
+        } else {
+            return Ok(None);
+        };
+
+        // Never pass on anything but an image, whatever the server says it is.
+        let content_type = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .filter(|value| value.as_bytes().starts_with(b"image/"))
+            .cloned()
+            .unwrap_or(HeaderValue::from_static("image/jpeg"));
+        let image = response.bytes().await?;
+        // The page adds a version to the address that changes with the poster.
+        let cache = HeaderValue::from_static("private, max-age=2592000, immutable");
+        Ok(Some(
+            (
+                [
+                    (header::CONTENT_TYPE, content_type),
+                    (header::CACHE_CONTROL, cache),
+                    (
+                        header::X_CONTENT_TYPE_OPTIONS,
+                        HeaderValue::from_static("nosniff"),
+                    ),
+                ],
+                image,
+            )
+                .into_response(),
+        ))
+    }
+}
+
+async fn series_files(
+    sonarr: &SonarrClient,
+    series_ids: impl Iterator<Item = u32>,
+) -> Result<HashMap<u32, Vec<SeriesFile>>> {
+    let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS));
+    let mut requests = JoinSet::new();
+    for series_id in series_ids {
+        let (sonarr, semaphore) = (sonarr.clone(), semaphore.clone());
+        requests.spawn(async move {
+            let _permit = semaphore.acquire_owned().await?;
+            anyhow::Ok((series_id, sonarr.series_files(series_id).await?))
+        });
+    }
+
+    let mut files = HashMap::new();
+    while let Some(result) = requests.join_next().await {
+        let (series_id, series_files) = result??;
+        files.insert(series_id, series_files);
+    }
+    Ok(files)
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ShowView {
+    title: String,
+    year: u32,
+    tvdb_id: TvdbId,
+    monitored: bool,
+    poster: String,
+    seasons: Vec<SeasonView>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SeasonView {
+    number: u32,
+    monitored: bool,
+    poster: String,
+    episodes: u32,
+    files: usize,
+    size: u64,
+    /// Release groups of the files, most common first.
+    groups: Vec<String>,
+    /// How many files are from a release on SeaDex.
+    from_seadex: usize,
+    /// How many files are from a release SeaDex marks Best.
+    from_best: usize,
+    entries: Vec<EntryView>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EntryView {
+    anilist_id: AniListId,
+    notes: String,
+    incomplete: bool,
+    /// Whether Sonarr's searches for the season cover this entry.
+    searched: bool,
+    releases: Vec<ReleaseView>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ReleaseView {
+    group: String,
+    links: Vec<Link>,
+    /// More than one if the group released its episodes separately.
+    torrents: usize,
+    best: bool,
+    dual_audio: bool,
+    remux: bool,
+    tags: Vec<String>,
+    size: u64,
+    episode_size: u64,
+    /// How many of the season's files are from this release.
+    files: usize,
+    /// Whether this is what Sonarr would be offered first.
+    pick: bool,
+    /// Why Sonarr is never offered this.
+    rejection: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct Link {
+    name: String,
+    url: String,
+}
+
+fn show_view(
+    series: &Series,
+    mapped: &[(u32, AniListId)],
+    files: &[SeriesFile],
+    entries: &HashMap<AniListId, Entry>,
+    posters: &Posters,
+    scoring: &ScoringConfig,
+) -> ShowView {
+    let show_poster = posters.get(&(series.tvdb_id, None));
+    let mut seasons: Vec<SeasonView> = series
+        .seasons
+        .iter()
+        .filter(|season| season.season_number > 0)
+        .map(|season| {
+            let number = season.season_number;
+            let files: Vec<&SeriesFile> = files
+                .iter()
+                .filter(|file| file.season_number == number)
+                .collect();
+            let entries: Vec<&Entry> = mapped
+                .iter()
+                .filter(|(season, _)| *season == number)
+                .filter_map(|(_, anilist_id)| entries.get(anilist_id))
+                .collect();
+            // Searches only use the first mapped entry.
+            let searched = mapped
+                .iter()
+                .find(|(season, _)| *season == number)
+                .map(|(_, anilist_id)| *anilist_id);
+            let from = |wanted: fn(&Listing) -> bool| {
+                files
+                    .iter()
+                    .filter(|file| {
+                        entries
+                            .iter()
+                            .flat_map(|entry| &entry.listings)
+                            .any(|listing| {
+                                wanted(listing) && listing.file_sizes.contains(&file.size)
+                            })
+                    })
+                    .count()
+            };
+
+            let poster = match posters.get(&(series.tvdb_id, Some(number))) {
+                Some(path) => poster_url(series.tvdb_id, &number.to_string(), Some(path)),
+                None => poster_url(series.tvdb_id, "show", show_poster),
+            };
+            SeasonView {
+                number,
+                monitored: series.monitored && season.monitored,
+                poster,
+                episodes: season
+                    .statistics
+                    .as_ref()
+                    .map_or(0, |statistics| statistics.total_episode_count),
+                files: files.len(),
+                size: files.iter().map(|file| file.size).sum(),
+                groups: release_groups(&files),
+                from_seadex: from(|_| true),
+                from_best: from(|listing| listing.is_best),
+                entries: entries
+                    .iter()
+                    .map(|entry| {
+                        entry_view(entry, searched == Some(entry.anilist_id), &files, scoring)
+                    })
+                    .collect(),
+            }
+        })
+        .collect();
+    seasons.sort_by_key(|season| season.number);
+
+    ShowView {
+        title: series.title.clone(),
+        year: series.year,
+        tvdb_id: series.tvdb_id,
+        monitored: series.monitored,
+        poster: poster_url(series.tvdb_id, "show", show_poster),
+        seasons,
+    }
+}
+
+/// `path` is only used for a version, so that browsers can keep posters until
+/// they change.
+fn poster_url(tvdb_id: TvdbId, season: &str, path: Option<&String>) -> String {
+    let mut hasher = DefaultHasher::new();
+    path.hash(&mut hasher);
+    let version = hasher.finish();
+    format!("library/poster/{tvdb_id}/{season}?v={version:x}")
+}
+
+fn release_groups(files: &[&SeriesFile]) -> Vec<String> {
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for group in files
+        .iter()
+        .filter_map(|file| file.release_group.as_deref())
+    {
+        *counts.entry(group).or_default() += 1;
+    }
+    let mut groups: Vec<(&str, usize)> = counts.into_iter().collect();
+    groups.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+    groups
+        .into_iter()
+        .map(|(group, _)| group.to_string())
+        .collect()
+}
+
+fn entry_view(
+    entry: &Entry,
+    searched: bool,
+    files: &[&SeriesFile],
+    scoring: &ScoringConfig,
+) -> EntryView {
+    let offered: Vec<Torrent> = entry
+        .listings
+        .iter()
+        .filter_map(|listing| listing.torrent.clone())
+        .filter(|torrent| searched && torrent.feature_count > 1 && scoring.is_allowed(torrent))
+        .collect();
+    let picks: HashSet<&str> = offered
+        .iter()
+        .zip(scoring.priorities(&offered))
+        .filter(|(_, preferred)| *preferred)
+        .map(|(torrent, _)| torrent.id.as_str())
+        .collect();
+
+    let mut releases: Vec<ReleaseView> = Vec::new();
+    // The same release is often listed once for each tracker it is on.
+    let mut seen: HashMap<(&str, u64, bool), usize> = HashMap::new();
+    // Groups that released single episodes, which are shown as one release.
+    let mut singles: HashMap<(&str, &str, bool, bool), usize> = HashMap::new();
+    for listing in &entry.listings {
+        let link = Link {
+            name: listing.tracker.clone(),
+            url: listing.url.clone(),
+        };
+        let pick = listing
+            .torrent
+            .as_ref()
+            .is_some_and(|torrent| picks.contains(torrent.id.as_str()));
+        let rejection = rejection(listing, scoring);
+
+        let key = (
+            listing.release_group.as_str(),
+            listing.size_bytes,
+            listing.is_best,
+        );
+        if let Some(index) = seen.get(&key) {
+            let release = &mut releases[*index];
+            release.links.push(link);
+            release.pick |= pick;
+            // Available if any of the trackers has it. Otherwise, the reason from
+            // one that is set up says more than the tracker missing.
+            release.rejection = match (release.rejection.take(), rejection) {
+                (Some(_), Some(new)) if listing.torrent.is_some() => Some(new),
+                (Some(known), Some(_)) => Some(known),
+                _ => None,
+            };
+            continue;
+        }
+        let have = files
+            .iter()
+            .filter(|file| listing.file_sizes.contains(&file.size))
+            .count();
+        if listing.feature_count < 2 {
+            let key = (
+                listing.release_group.as_str(),
+                listing.tracker.as_str(),
+                listing.is_best,
+                listing.dual_audio,
+            );
+            if let Some(index) = singles.get(&key) {
+                let release = &mut releases[*index];
+                release.torrents += 1;
+                release.size += listing.size_bytes;
+                release.files += have;
+                continue;
+            }
+            singles.insert(key, releases.len());
+        }
+        seen.insert(key, releases.len());
+        releases.push(ReleaseView {
+            group: listing.release_group.clone(),
+            links: vec![link],
+            best: listing.is_best,
+            dual_audio: listing.dual_audio,
+            remux: listing.is_remux,
+            tags: listing.tags.clone(),
+            size: listing.size_bytes,
+            episode_size: listing.episode_bytes,
+            files: have,
+            torrents: 1,
+            pick,
+            rejection,
+        });
+    }
+    releases.sort_by_key(|release| {
+        (
+            release.files == 0,
+            !release.pick,
+            release.rejection.is_some(),
+            !release.best,
+        )
+    });
+
+    EntryView {
+        anilist_id: entry.anilist_id,
+        notes: entry.notes.clone(),
+        incomplete: entry.incomplete,
+        searched,
+        releases,
+    }
+}
+
+fn rejection(listing: &Listing, scoring: &ScoringConfig) -> Option<String> {
+    let Some(torrent) = &listing.torrent else {
+        return Some(if listing.tags.iter().any(|tag| tag == "Incomplete") {
+            "Incomplete".to_string()
+        } else {
+            format!("Only on {}", listing.tracker)
+        });
+    };
+    if torrent.feature_count < 2 {
+        return Some("Not a season pack".to_string());
+    }
+    scoring.rejection(torrent)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::releases::Tracker;
+
+    fn listing(group: &str, tracker: &str, features: usize, sizes: &[u64]) -> Listing {
+        let size_bytes = sizes.iter().sum();
+        let torrent = (tracker == "Nyaa").then(|| Torrent {
+            id: format!("{group}{size_bytes}"),
+            download_url: String::new(),
+            source_url: String::new(),
+            info_hash: None,
+            published: None,
+            created: None,
+            feature_count: features,
+            episode_bytes: sizes[0],
+            is_remux: false,
+            size_bytes,
+            is_best: true,
+            dual_audio: true,
+            tags: Vec::new(),
+            anilist_id: None,
+            tracker: Tracker::Nyaa,
+        });
+        Listing {
+            release_group: group.to_string(),
+            tracker: tracker.to_string(),
+            url: String::new(),
+            is_best: true,
+            dual_audio: true,
+            tags: Vec::new(),
+            size_bytes,
+            episode_bytes: sizes[0],
+            is_remux: false,
+            feature_count: features,
+            file_sizes: sizes.iter().copied().collect(),
+            torrent,
+        }
+    }
+
+    fn view(listings: Vec<Listing>, sizes: &[u64]) -> EntryView {
+        let entry = Entry {
+            anilist_id: AniListId(1),
+            notes: String::new(),
+            incomplete: false,
+            listings,
+        };
+        let files: Vec<SeriesFile> = sizes
+            .iter()
+            .map(|size| SeriesFile {
+                season_number: 1,
+                size: *size,
+                release_group: None,
+            })
+            .collect();
+        let files: Vec<&SeriesFile> = files.iter().collect();
+        entry_view(&entry, true, &files, &ScoringConfig::default())
+    }
+
+    #[test]
+    fn merges_trackers_of_a_release() {
+        let listings = vec![
+            listing("Other", "AB", 2, &[7, 8]),
+            listing("Group", "AB", 2, &[10, 11]),
+            listing("Group", "Nyaa", 2, &[10, 11]),
+        ];
+        let releases = view(listings, &[10, 11, 99]).releases;
+        assert_eq!(releases.len(), 2);
+        assert_eq!(releases[0].group, "Group");
+        assert_eq!(releases[0].links.len(), 2);
+        assert_eq!(releases[0].files, 2);
+        assert!(releases[0].pick);
+        assert_eq!(releases[0].rejection, None);
+        assert_eq!(releases[1].rejection.as_deref(), Some("Only on AB"));
+        assert!(!releases[1].pick);
+    }
+
+    #[test]
+    fn merges_single_episodes_of_a_group() {
+        let listings = vec![
+            listing("Group", "Nyaa", 1, &[10]),
+            listing("Group", "Nyaa", 1, &[11]),
+        ];
+        let releases = view(listings, &[10, 11]).releases;
+        assert_eq!(releases.len(), 1);
+        assert_eq!((releases[0].torrents, releases[0].files), (2, 2));
+        assert_eq!(releases[0].size, 21);
+        assert!(!releases[0].pick);
+    }
+}

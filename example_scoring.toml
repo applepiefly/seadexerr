@@ -8,9 +8,8 @@
 # matches. The highest scorer(s) win. Weights are integers and may be negative.
 # Unlisted tags score 0.
 
-# Season packs only. Drop full remuxes: packs labelled as one with episodes over
-# 4 GB, unlabelled packs over 6 GB that don't look like encodes, and anything
-# over 10 GB per episode. On by default in this fork.
+# Season packs only. Drop packs labelled as remuxes, unless their episodes are
+# under 4 GB. On by default in this fork.
 exclude_remuxes = true
 
 # Season packs only. For each GB a typical episode is over `episode_gb`, the

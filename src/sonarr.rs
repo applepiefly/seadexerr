@@ -5,7 +5,7 @@ use std::{
     sync::Arc,
 };
 
-use reqwest::Client;
+use reqwest::{Client, Response};
 use serde::{Deserialize, de::DeserializeOwned};
 use thiserror::Error;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -116,7 +116,7 @@ impl SonarrClient {
         season: u32,
     ) -> Result<SeasonFiles, SonarrError> {
         let series: Vec<LibrarySeries> = self
-            .get(tvdb_id, "api/v3/series", &[("tvdbId", tvdb_id.to_string())])
+            .get("api/v3/series", &[("tvdbId", tvdb_id.to_string())])
             .await?;
         let Some(series) = series.first() else {
             return Ok(SeasonFiles::default());
@@ -124,11 +124,7 @@ impl SonarrClient {
         let series_id = ("seriesId", series.id.to_string());
 
         let mut files: Vec<EpisodeFile> = self
-            .get(
-                tvdb_id,
-                "api/v3/episodefile",
-                std::slice::from_ref(&series_id),
-            )
+            .get("api/v3/episodefile", std::slice::from_ref(&series_id))
             .await?;
         files.retain(|file| file.season_number == season);
         if files.is_empty() {
@@ -137,7 +133,6 @@ impl SonarrClient {
 
         let history: Vec<HistoryRecord> = self
             .get(
-                tvdb_id,
                 "api/v3/history/series",
                 &[series_id, ("seasonNumber", season.to_string())],
             )
@@ -146,14 +141,47 @@ impl SonarrClient {
         Ok(trace_files(&files, &history))
     }
 
+    /// Every series in Sonarr.
+    pub async fn library(&self) -> Result<Vec<Series>, SonarrError> {
+        self.get("api/v3/series", &[]).await
+    }
+
+    /// The id of the tag with this name, if there is one.
+    pub async fn tag_id(&self, label: &str) -> Result<Option<u32>, SonarrError> {
+        let tags: Vec<Tag> = self.get("api/v3/tag", &[]).await?;
+        Ok(tags
+            .into_iter()
+            .find(|tag| tag.label.eq_ignore_ascii_case(label))
+            .map(|tag| tag.id))
+    }
+
+    pub async fn series_files(&self, series_id: u32) -> Result<Vec<SeriesFile>, SonarrError> {
+        self.get("api/v3/episodefile", &[("seriesId", series_id.to_string())])
+            .await
+    }
+
+    /// Sonarr's own poster for a series.
+    pub async fn poster(&self, series_id: u32) -> Result<Response, SonarrError> {
+        self.send(
+            &format!("api/v3/mediacover/{series_id}/poster-500.jpg"),
+            &[],
+        )
+        .await
+    }
+
     async fn get<T: DeserializeOwned>(
         &self,
-        tvdb_id: TvdbId,
         path: &str,
         params: &[(&str, String)],
     ) -> Result<T, SonarrError> {
+        Ok(self.send(path, params).await?.json().await?)
+    }
+
+    async fn send(&self, path: &str, params: &[(&str, String)]) -> Result<Response, SonarrError> {
         let mut url = self.config.url.join(path).map_err(SonarrError::Url)?;
-        url.query_pairs_mut().extend_pairs(params);
+        if !params.is_empty() {
+            url.query_pairs_mut().extend_pairs(params);
+        }
 
         let response = self
             .http
@@ -164,14 +192,14 @@ impl SonarrClient {
 
         let status = response.status();
         if !status.is_success() {
-            return Err(SonarrError::Api {
-                tvdb_id,
+            return Err(SonarrError::Status {
+                path: path.to_string(),
                 status: status.as_u16(),
                 body: response.text().await.unwrap_or_default(),
             });
         }
 
-        Ok(response.json().await?)
+        Ok(response)
     }
 
     async fn cached_title(&self, tvdb_id: TvdbId) -> Option<String> {
@@ -227,6 +255,53 @@ impl SonarrClient {
 struct SeriesLookupEntry {
     #[serde(default)]
     title: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Tag {
+    id: u32,
+    label: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Series {
+    pub id: u32,
+    pub tvdb_id: TvdbId,
+    pub title: String,
+    #[serde(default)]
+    pub sort_title: String,
+    #[serde(default)]
+    pub year: u32,
+    #[serde(default)]
+    pub monitored: bool,
+    #[serde(default)]
+    pub tags: Vec<u32>,
+    #[serde(default)]
+    pub seasons: Vec<Season>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Season {
+    pub season_number: u32,
+    #[serde(default)]
+    pub monitored: bool,
+    pub statistics: Option<SeasonStatistics>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SeasonStatistics {
+    pub total_episode_count: u32,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SeriesFile {
+    pub season_number: u32,
+    pub size: u64,
+    pub release_group: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -362,6 +437,12 @@ pub enum SonarrError {
     #[error("Sonarr api returned {status} for tvdb {tvdb_id}: {body}")]
     Api {
         tvdb_id: TvdbId,
+        status: u16,
+        body: String,
+    },
+    #[error("Sonarr api returned {status} for {path}: {body}")]
+    Status {
+        path: String,
         status: u16,
         body: String,
     },

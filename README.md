@@ -4,8 +4,8 @@ A Prowlarr indexer for [Seadex](https://seadex.moe/) torrents. Always get the be
 
 > [!IMPORTANT]
 > This is a fork of [Ryder-C/seadexerr](https://github.com/Ryder-C/seadexerr) that
-> only returns releases marked Dual Audio on Seadex and skips full remuxes of
-> series. If that leaves nothing for a show or movie, it returns nothing. Set
+> only returns releases marked Dual Audio on Seadex and skips packs labelled as
+> remuxes. If that leaves nothing for a show or movie, it returns nothing. Set
 > `require_tags = []` or `exclude_remuxes = false` in `scoring.toml` to turn these
 > off. It can also [replace older releases](#replacing-older-releases).
 
@@ -42,13 +42,15 @@ Most can be left as default
 | `SEADEXERR_HOST`            | `0.0.0.0`                                                            | Interface the HTTP server listens on.                                                                       |
 | `SEADEXERR_PORT`            | `2071`                                                               | TCP port Seadexerr binds to. Must be a valid `u16`.                                                         |
 | `SEADEXERR_PUBLIC_BASE_URL` | (optional; falls back to `http://{SEADEXERR_HOST}:{SEADEXERR_PORT}`) | Base URL advertised in the Torznab feed. Set when running behind a reverse proxy.                           |
+| `PLEX_TOKEN`                | (optional)                                                           | Plex token used to show your own posters. See [Library Page](#library-page).                                |
+| `PLEX_URL`                  | `http://localhost:32400/`                                            | Base URL for your Plex server.                                                                              |
 | `AB_PASSKEY`                | (optional)                                                           | AnimeBytes passkey. See [AnimeBytes Support](#animebytes-support).                                          |
 
 \* At least one of `SONARR_API_KEY` or `RADARR_API_KEY` must be provided. If only one is provided, the other service is disabled.
 
 ### Docker Secrets
 
-`SONARR_API_KEY`, `RADARR_API_KEY` and `AB_PASSKEY` can also be read from a file by appending `_FILE` to the variable name. Set either the variable or its `_FILE` variant, not both.
+`SONARR_API_KEY`, `RADARR_API_KEY`, `AB_PASSKEY` and `PLEX_TOKEN` can also be read from a file by appending `_FILE` to the variable name. Set either the variable or its `_FILE` variant, not both.
 
 ```yaml
 services:
@@ -113,6 +115,16 @@ Imported files don't keep the marker, so the next new best can replace them too.
 Seasons with any file that didn't come from Seadex are left alone. Use
 `prefer_newer = "log"` first to see what would be replaced. This only applies to
 Sonarr.
+
+## Library Page
+
+Open `http://seadexerr:2071/` in a browser to see the anime in Sonarr with the
+release each season has and everything Seadex lists for it. A file counts as being
+from a Seadex release when their sizes match exactly. The page can't change
+anything, but has no login, so don't expose it to the internet.
+
+It uses Sonarr's posters. Set `PLEX_URL` and `PLEX_TOKEN` to use the show and
+season posters you chose in Plex instead.
 
 ## AnimeBytes Support
 

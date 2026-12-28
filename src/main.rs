@@ -2,8 +2,10 @@ mod config;
 mod fs;
 mod http;
 mod ids;
+mod library;
 mod mapping;
 mod newer;
+mod plex;
 mod radarr;
 mod releases;
 mod scoring;
@@ -19,6 +21,7 @@ use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt, util::SubscriberI
 
 use crate::config::AppConfig;
 use crate::mapping::PlexAniBridgeMappings;
+use crate::plex::PlexClient;
 use crate::radarr::RadarrClient;
 use crate::releases::ReleasesClient;
 use crate::service::SearchService;
@@ -55,6 +58,11 @@ async fn main() -> anyhow::Result<()> {
         .transpose()
         .context("failed to construct Sonarr client")?;
 
+    let plex = config
+        .plex
+        .clone()
+        .map(|plex_config| PlexClient::new(http_client.clone(), plex_config));
+
     let radarr = config
         .radarr
         .as_ref()
@@ -66,7 +74,7 @@ async fn main() -> anyhow::Result<()> {
         sonarr, radarr, releases, mappings, config,
     ));
 
-    let app = http::router(state.clone());
+    let app = http::router(state.clone()).merge(library::router(state, plex));
 
     let listener = TcpListener::bind(listen_addr)
         .await
