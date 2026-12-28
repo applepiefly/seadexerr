@@ -44,13 +44,16 @@ Most can be left as default
 | `SEADEXERR_PUBLIC_BASE_URL` | (optional; falls back to `http://{SEADEXERR_HOST}:{SEADEXERR_PORT}`) | Base URL advertised in the Torznab feed. Set when running behind a reverse proxy.                           |
 | `PLEX_TOKEN`                | (optional)                                                           | Plex token used to show your own posters. See [Library Page](#library-page).                                |
 | `PLEX_URL`                  | `http://localhost:32400/`                                            | Base URL for your Plex server.                                                                              |
+| `QBITTORRENT_URL`           | (optional)                                                           | qBittorrent address, to also show downloads that Sonarr didn't start. See [Library Page](#library-page).    |
+| `QBITTORRENT_USERNAME`      | (optional)                                                           | Not needed if qBittorrent lets Seadexerr's address in without a login.                                      |
+| `QBITTORRENT_PASSWORD`      | (optional)                                                           | Same as above.                                                                                              |
 | `AB_PASSKEY`                | (optional)                                                           | AnimeBytes passkey. See [AnimeBytes Support](#animebytes-support).                                          |
 
 \* At least one of `SONARR_API_KEY` or `RADARR_API_KEY` must be provided. If only one is provided, the other service is disabled.
 
 ### Docker Secrets
 
-`SONARR_API_KEY`, `RADARR_API_KEY`, `AB_PASSKEY` and `PLEX_TOKEN` can also be read from a file by appending `_FILE` to the variable name. Set either the variable or its `_FILE` variant, not both.
+`SONARR_API_KEY`, `RADARR_API_KEY`, `AB_PASSKEY`, `PLEX_TOKEN` and `QBITTORRENT_PASSWORD` can also be read from a file by appending `_FILE` to the variable name. Set either the variable or its `_FILE` variant, not both.
 
 ```yaml
 services:
@@ -124,6 +127,9 @@ from a Seadex release when their sizes match exactly.
 **Download** has Sonarr search for the season and grab that release, even if Sonarr
 wouldn't upgrade to it by itself. The new files then replace the ones you have. The
 page has no login, so don't expose it to the internet.
+
+Seasons in Sonarr's queue show their progress. Set `QBITTORRENT_URL` to include
+Seadex releases you added to qBittorrent yourself.
 
 It uses Sonarr's posters. Set `PLEX_URL` and `PLEX_TOKEN` to use the show and
 season posters you chose in Plex instead.

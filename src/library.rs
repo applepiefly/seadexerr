@@ -10,7 +10,7 @@ use anyhow::{Context, Result};
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
@@ -24,22 +24,26 @@ use url::{Host, Url};
 
 use crate::ids::{AniListId, TvdbId};
 use crate::plex::{PlexClient, Posters};
+use crate::qbittorrent::QbittorrentClient;
 use crate::releases::{Entry, Listing, Torrent};
 use crate::scoring::ScoringConfig;
 use crate::service::SearchService;
-use crate::sonarr::{Series, SeriesFile, SonarrClient};
+use crate::sonarr::{DownloadState, Series, SeriesFile, SonarrClient};
 
 const PAGE: &str = include_str!("library.html");
 /// Series with this Sonarr tag are shown even if they aren't mapped to AniList.
 const ANIME_TAG: &str = "anime";
 /// How old the overview can get before opening the page updates it.
 const MAX_AGE: Duration = Duration::from_secs(10 * 60);
+/// How old it has to be to update it on request.
+const MIN_AGE: Duration = Duration::from_secs(20);
 const MAX_CONCURRENT_REQUESTS: usize = 6;
 const POSTER_WIDTH: u32 = 480;
 
 struct Library {
     service: Arc<SearchService>,
     plex: Option<PlexClient>,
+    qbittorrent: Option<QbittorrentClient>,
     current: RwLock<Option<Arc<Snapshot>>>,
     /// Held while updating, so that only one update runs at a time.
     update: Mutex<()>,
@@ -55,12 +59,19 @@ struct Snapshot {
     series: HashMap<TvdbId, u32>,
     /// The releases that can be downloaded, by series, season and record id.
     downloadable: HashSet<(TvdbId, u32, String)>,
+    /// The seasons each release is listed for, by lowercase info hash.
+    torrents: HashMap<String, Vec<(TvdbId, u32)>>,
 }
 
-pub fn router(service: Arc<SearchService>, plex: Option<PlexClient>) -> Router {
+pub fn router(
+    service: Arc<SearchService>,
+    plex: Option<PlexClient>,
+    qbittorrent: Option<QbittorrentClient>,
+) -> Router {
     let library = Arc::new(Library {
         service,
         plex,
+        qbittorrent,
         current: RwLock::new(None),
         update: Mutex::new(()),
         search: Mutex::new(()),
@@ -78,8 +89,23 @@ async fn page() -> impl IntoResponse {
     ([(header::CACHE_CONTROL, "no-cache")], Html(PAGE))
 }
 
-async fn overview(State(library): State<Arc<Library>>) -> Response {
-    match library.snapshot().await {
+#[derive(Debug, Deserialize)]
+struct OverviewQuery {
+    /// Set after a download finishes, when an old overview won't do.
+    #[serde(default)]
+    fresh: bool,
+}
+
+async fn overview(
+    State(library): State<Arc<Library>>,
+    Query(query): Query<OverviewQuery>,
+) -> Response {
+    let snapshot = if query.fresh {
+        library.fresh_snapshot().await
+    } else {
+        library.snapshot().await
+    };
+    match snapshot {
         Ok(snapshot) => (
             [
                 (header::CONTENT_TYPE, "application/json"),
@@ -97,14 +123,10 @@ async fn overview(State(library): State<Arc<Library>>) -> Response {
 }
 
 async fn queue(State(library): State<Arc<Library>>) -> Response {
-    let Some(sonarr) = &library.service.sonarr else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    match sonarr.queue().await {
+    match library.queue().await {
         Ok(queue) => ([(header::CACHE_CONTROL, "no-store")], Json(queue)).into_response(),
         Err(error) => {
-            let error = format!("{:#}", anyhow::Error::from(error));
-            warn!(error, "failed to read Sonarr's queue");
+            warn!(error = format!("{error:#}"), "failed to read the queue");
             StatusCode::BAD_GATEWAY.into_response()
         }
     }
@@ -235,6 +257,16 @@ impl Library {
         self.refresh().await
     }
 
+    async fn fresh_snapshot(&self) -> Result<Arc<Snapshot>> {
+        let _updating = self.update.lock().await;
+        if let Some(snapshot) = self.current.read().await.clone()
+            && snapshot.created.elapsed() < MIN_AGE
+        {
+            return Ok(snapshot);
+        }
+        self.refresh().await
+    }
+
     async fn refresh(&self) -> Result<Arc<Snapshot>> {
         let snapshot = Arc::new(self.build().await?);
         *self.current.write().await = Some(snapshot.clone());
@@ -317,6 +349,25 @@ impl Library {
             })
             .collect();
 
+        let mut torrents: HashMap<String, Vec<(TvdbId, u32)>> = HashMap::new();
+        for (series, seasons) in &library {
+            for (season, anilist_id) in seasons.iter().filter(|(season, _)| *season > 0) {
+                let listings = entries.get(anilist_id).map(|entry| &entry.listings);
+                for torrent in listings
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|listing| listing.torrent.as_ref())
+                {
+                    if let Some(info_hash) = &torrent.info_hash {
+                        let seasons = torrents.entry(info_hash.to_lowercase()).or_default();
+                        if !seasons.contains(&(series.tvdb_id, *season)) {
+                            seasons.push((series.tvdb_id, *season));
+                        }
+                    }
+                }
+            }
+        }
+
         Ok(Snapshot {
             created: Instant::now(),
             json: serde_json::to_vec(&json!({ "shows": shows }))?.into(),
@@ -326,7 +377,71 @@ impl Library {
                 .map(|(series, _)| (series.tvdb_id, series.id))
                 .collect(),
             downloadable,
+            torrents,
         })
+    }
+
+    /// What is being downloaded for the shows on the page. qBittorrent also knows
+    /// about torrents that Sonarr didn't start.
+    async fn queue(self: &Arc<Self>) -> Result<Vec<DownloadView>> {
+        let snapshot = self.snapshot().await?;
+        let sonarr = self
+            .service
+            .sonarr
+            .as_ref()
+            .context("Sonarr isn't set up")?;
+        let (queue, torrents) = tokio::join!(sonarr.queue(), async {
+            match &self.qbittorrent {
+                Some(qbittorrent) => qbittorrent.downloads().await,
+                None => Ok(Vec::new()),
+            }
+        });
+        let torrents = torrents.unwrap_or_else(|error| {
+            let error = format!("{:#}", anyhow::Error::from(error));
+            warn!(error, "failed to read downloads from qBittorrent");
+            Vec::new()
+        });
+
+        let tvdb_ids: HashMap<u32, TvdbId> = snapshot
+            .series
+            .iter()
+            .map(|(tvdb_id, series_id)| (*series_id, *tvdb_id))
+            .collect();
+        let queue = queue?;
+        let known: HashSet<String> = queue.iter().map(|download| download.id.clone()).collect();
+        let mut views: Vec<DownloadView> = queue
+            .into_iter()
+            .filter_map(|download| {
+                Some(DownloadView {
+                    tvdb_id: *tvdb_ids.get(&download.series_id)?,
+                    season: download.season,
+                    id: download.id,
+                    state: download.state,
+                    progress: download.progress,
+                    seconds_left: download.seconds_left,
+                    problem: download.problem,
+                })
+            })
+            .collect();
+
+        for torrent in torrents {
+            let id = torrent.hash.to_lowercase();
+            if known.contains(&id) {
+                continue;
+            }
+            for (tvdb_id, season) in snapshot.torrents.get(&id).into_iter().flatten() {
+                views.push(DownloadView {
+                    tvdb_id: *tvdb_id,
+                    season: *season,
+                    id: id.clone(),
+                    state: torrent.state(),
+                    progress: torrent.progress,
+                    seconds_left: torrent.seconds_left(),
+                    problem: None,
+                });
+            }
+        }
+        Ok(views)
     }
 
     async fn download(self: &Arc<Self>, request: &DownloadRequest) -> Result<bool> {
@@ -487,6 +602,19 @@ struct ReleaseView {
     pick: bool,
     /// Why Sonarr is never offered this.
     rejection: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DownloadView {
+    tvdb_id: TvdbId,
+    season: u32,
+    /// Lowercase info hash.
+    id: String,
+    state: DownloadState,
+    progress: f64,
+    seconds_left: Option<u64>,
+    problem: Option<String>,
 }
 
 #[derive(Debug, Serialize)]

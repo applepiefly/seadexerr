@@ -35,6 +35,10 @@ struct EnvConfig {
     plex_token_file: Option<PathBuf>,
     #[serde(default = "default_plex_url")]
     plex_url: Url,
+    qbittorrent_url: Option<Url>,
+    qbittorrent_username: Option<String>,
+    qbittorrent_password: Option<String>,
+    qbittorrent_password_file: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -46,6 +50,7 @@ pub struct AppConfig {
     pub scoring: ScoringConfig,
     pub ab_passkey: Option<String>,
     pub plex: Option<PlexConfig>,
+    pub qbittorrent: Option<QbittorrentConfig>,
 }
 
 impl AppConfig {
@@ -73,12 +78,21 @@ impl TryFrom<EnvConfig> for AppConfig {
             plex_token,
             plex_token_file,
             plex_url,
+            qbittorrent_url,
+            qbittorrent_username,
+            qbittorrent_password,
+            qbittorrent_password_file,
         } = env_config;
 
         let sonarr_api_key = resolve_secret("SONARR_API_KEY", sonarr_api_key, sonarr_api_key_file)?;
         let radarr_api_key = resolve_secret("RADARR_API_KEY", radarr_api_key, radarr_api_key_file)?;
         let ab_passkey = resolve_secret("AB_PASSKEY", ab_passkey, ab_passkey_file)?;
         let plex_token = resolve_secret("PLEX_TOKEN", plex_token, plex_token_file)?;
+        let qbittorrent_password = resolve_secret(
+            "QBITTORRENT_PASSWORD",
+            qbittorrent_password,
+            qbittorrent_password_file,
+        )?;
 
         let listen_addr = SocketAddr::new(seadexerr_host, seadexerr_port);
 
@@ -109,6 +123,11 @@ impl TryFrom<EnvConfig> for AppConfig {
                 url: plex_url,
                 token,
             }),
+            qbittorrent: qbittorrent_url.map(|url| QbittorrentConfig {
+                url,
+                username: qbittorrent_username,
+                password: qbittorrent_password,
+            }),
         })
     }
 }
@@ -129,6 +148,13 @@ pub struct RadarrConfig {
 pub struct PlexConfig {
     pub url: Url,
     pub token: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct QbittorrentConfig {
+    pub url: Url,
+    pub username: Option<String>,
+    pub password: Option<String>,
 }
 
 /// Resolves a secret from either `NAME` or `NAME_FILE` (e.g. a Docker secret).
@@ -198,6 +224,10 @@ mod tests {
             plex_token: None,
             plex_token_file: None,
             plex_url: default_plex_url(),
+            qbittorrent_url: None,
+            qbittorrent_username: None,
+            qbittorrent_password: None,
+            qbittorrent_password_file: None,
         }
     }
 

@@ -6,6 +6,7 @@ mod library;
 mod mapping;
 mod newer;
 mod plex;
+mod qbittorrent;
 mod radarr;
 mod releases;
 mod scoring;
@@ -22,6 +23,7 @@ use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt, util::SubscriberI
 use crate::config::AppConfig;
 use crate::mapping::PlexAniBridgeMappings;
 use crate::plex::PlexClient;
+use crate::qbittorrent::QbittorrentClient;
 use crate::radarr::RadarrClient;
 use crate::releases::ReleasesClient;
 use crate::service::SearchService;
@@ -63,6 +65,11 @@ async fn main() -> anyhow::Result<()> {
         .clone()
         .map(|plex_config| PlexClient::new(http_client.clone(), plex_config));
 
+    let qbittorrent = config
+        .qbittorrent
+        .clone()
+        .map(|qbittorrent_config| QbittorrentClient::new(http_client.clone(), qbittorrent_config));
+
     let radarr = config
         .radarr
         .as_ref()
@@ -74,7 +81,7 @@ async fn main() -> anyhow::Result<()> {
         sonarr, radarr, releases, mappings, config,
     ));
 
-    let app = http::router(state.clone()).merge(library::router(state, plex));
+    let app = http::router(state.clone()).merge(library::router(state, plex, qbittorrent));
 
     let listener = TcpListener::bind(listen_addr)
         .await

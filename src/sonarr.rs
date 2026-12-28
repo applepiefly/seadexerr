@@ -173,31 +173,12 @@ impl SonarrClient {
         .await
     }
 
-    /// The downloads in Sonarr's queue, by lowercase info hash.
-    pub async fn queue(&self) -> Result<HashMap<String, Download>, SonarrError> {
+    /// The downloads in Sonarr's queue, one for each season they are for.
+    pub async fn queue(&self) -> Result<Vec<Download>, SonarrError> {
         let queue: Queue = self
             .get("api/v3/queue", &[("pageSize", "1000".to_string())])
             .await?;
-        Ok(queue
-            .records
-            .into_iter()
-            .filter_map(|item| {
-                let progress = if item.size > 0.0 {
-                    1.0 - item.sizeleft / item.size
-                } else {
-                    0.0
-                };
-                let problem = item
-                    .status_messages
-                    .into_iter()
-                    .find_map(|status| status.messages.into_iter().next())
-                    .or(item.error_message);
-                Some((
-                    item.download_id?.to_lowercase(),
-                    Download { progress, problem },
-                ))
-            })
-            .collect())
+        Ok(downloads(queue.records))
     }
 
     /// Has Sonarr search for a season and download the release with this SeaDex
@@ -341,11 +322,18 @@ struct Queue {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct QueueItem {
+    series_id: Option<u32>,
+    season_number: Option<u32>,
     download_id: Option<String>,
     #[serde(default)]
     size: f64,
     #[serde(default)]
     sizeleft: f64,
+    timeleft: Option<String>,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    tracked_download_state: String,
     #[serde(default)]
     status_messages: Vec<StatusMessage>,
     error_message: Option<String>,
@@ -357,12 +345,97 @@ struct StatusMessage {
     messages: Vec<String>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DownloadState {
+    Queued,
+    Downloading,
+    Stalled,
+    Paused,
+    Importing,
+    /// It needs attention, see [`Download::problem`].
+    Problem,
+}
+
+#[derive(Debug)]
 pub struct Download {
+    pub series_id: u32,
+    pub season: u32,
+    /// Lowercase info hash, for torrents.
+    pub id: String,
+    pub state: DownloadState,
     /// From 0 to 1.
     pub progress: f64,
+    pub seconds_left: Option<u64>,
     /// Why Sonarr can't download or import it.
     pub problem: Option<String>,
+}
+
+/// A season pack has a record for each of its episodes, all with the size and
+/// progress of the whole pack.
+fn downloads(records: Vec<QueueItem>) -> Vec<Download> {
+    let mut downloads: Vec<Download> = Vec::new();
+    for item in records {
+        let (Some(series_id), Some(season), Some(id)) =
+            (item.series_id, item.season_number, item.download_id)
+        else {
+            continue;
+        };
+        let id = id.to_lowercase();
+        if downloads
+            .iter()
+            .any(|known| (known.series_id, known.season, &known.id) == (series_id, season, &id))
+        {
+            continue;
+        }
+
+        let progress = if item.size > 0.0 {
+            1.0 - item.sizeleft / item.size
+        } else {
+            0.0
+        };
+        let problem = item
+            .status_messages
+            .into_iter()
+            .find_map(|status| status.messages.into_iter().next())
+            .or(item.error_message);
+        let stalled = problem
+            .as_ref()
+            .is_some_and(|problem| problem.contains("stalled"));
+        let state = match (item.status.as_str(), item.tracked_download_state.as_str()) {
+            _ if stalled => DownloadState::Stalled,
+            _ if problem.is_some() => DownloadState::Problem,
+            ("failed" | "downloadClientUnavailable", _) => DownloadState::Problem,
+            ("completed", _) | (_, "importPending" | "importing") => DownloadState::Importing,
+            ("paused", _) => DownloadState::Paused,
+            ("queued" | "delay", _) => DownloadState::Queued,
+            _ => DownloadState::Downloading,
+        };
+        downloads.push(Download {
+            series_id,
+            season,
+            id,
+            state,
+            progress,
+            seconds_left: item.timeleft.as_deref().and_then(parse_timeleft),
+            problem: problem.filter(|_| !stalled),
+        });
+    }
+    downloads
+}
+
+/// Parses `[days.]hours:minutes:seconds`.
+fn parse_timeleft(value: &str) -> Option<u64> {
+    let (days, time) = match value.split_once('.') {
+        Some((days, time)) if !days.contains(':') => (days.parse().ok()?, time),
+        _ => (0, value),
+    };
+    let mut parts = time
+        .split(':')
+        .map(|part| part.split('.').next()?.parse::<u64>().ok());
+    let (hours, minutes, seconds) = (parts.next()??, parts.next()??, parts.next()??);
+    let total = ((days * 24 + hours) * 60 + minutes) * 60 + seconds;
+    (total > 0).then_some(total)
 }
 
 #[derive(Debug, Deserialize)]
@@ -630,6 +703,30 @@ mod tests {
             ]
         );
         assert_eq!(traced.grabbed.len(), 2);
+    }
+
+    #[test]
+    fn reads_the_queue() {
+        let queue: Queue = serde_json::from_str(
+            r#"{"records":[
+                {"seriesId":1,"seasonNumber":2,"downloadId":"AB","size":100,"sizeleft":25,"timeleft":"1.02:00:05","status":"downloading","trackedDownloadState":"downloading"},
+                {"seriesId":1,"seasonNumber":2,"downloadId":"AB","size":100,"sizeleft":25,"status":"downloading"},
+                {"seriesId":3,"seasonNumber":1,"downloadId":"CD","size":100,"sizeleft":100,"status":"warning","errorMessage":"The download is stalled with no connections"},
+                {"seriesId":4,"seasonNumber":1,"downloadId":"EF","size":100,"sizeleft":0,"status":"completed","trackedDownloadState":"importPending","statusMessages":[{"title":"x","messages":["Not an upgrade"]}]},
+                {"downloadId":"GH","size":1,"sizeleft":1}
+            ]}"#,
+        )
+        .unwrap();
+        let downloads = downloads(queue.records);
+        assert_eq!(downloads.len(), 3);
+        assert_eq!(downloads[0].id, "ab");
+        assert_eq!(downloads[0].state, DownloadState::Downloading);
+        assert_eq!(downloads[0].progress, 0.75);
+        assert_eq!(downloads[0].seconds_left, Some(26 * 3600 + 5));
+        assert_eq!(downloads[1].state, DownloadState::Stalled);
+        assert_eq!(downloads[1].problem, None);
+        assert_eq!(downloads[2].state, DownloadState::Problem);
+        assert_eq!(downloads[2].problem.as_deref(), Some("Not an upgrade"));
     }
 
     #[test]

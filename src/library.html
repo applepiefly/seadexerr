@@ -46,6 +46,21 @@ img{display:block;width:100%;aspect-ratio:2/3;object-fit:cover;background:var(--
 #grid a:hover .name{text-decoration:underline}
 .name{margin-top:8px;font-weight:600;line-height:1.25;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
 .line{font-size:14px;color:var(--soft)}
+.cover{position:relative}
+.badge{position:absolute;left:8px;bottom:14px;display:grid;place-items:center;width:32px;height:32px;border-radius:50%;background:#141414;color:#fff}
+svg{flex:none;width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+.progress{height:6px;border-radius:3px;background:light-dark(#d9d9d6,#3a3a39);overflow:hidden}
+.progress i{display:block;height:100%;border-radius:3px;background:var(--other)}
+.progress.stalled i,.progress.problem i,.progress.paused i{background:var(--swap)}
+.badge.stalled,.badge.problem,.badge.paused{color:#f3ac4b}
+.cover .progress{position:absolute;inset:auto 0 0;border-radius:0 0 6px 6px;background:#3a3a39}
+.cover .progress i{border-radius:0;background:#82aaf7}
+.cover .progress:is(.stalled,.problem,.paused) i{background:#f3ac4b}
+.status{display:flex;flex-wrap:wrap;gap:6px 8px;align-items:center;margin-top:8px;font-weight:600;font-size:15px}
+.status:empty{display:none}
+.status span{flex:1}
+.status .progress{flex:1 0 100%;max-width:420px}
+.filters svg{width:15px;height:15px;margin-right:7px;vertical-align:-2px}
 .bar{display:flex;gap:3px;margin-top:8px}
 .bar i{flex:1;height:5px;border-radius:3px;background:var(--none)}
 .bar .best,.bar .other,.dot.on{background:var(--best)}.bar .swap,.dot.swap{background:var(--swap)}
@@ -70,17 +85,17 @@ img{display:block;width:100%;aspect-ratio:2/3;object-fit:cover;background:var(--
 .mark.have{color:var(--best)}.mark.pick{color:var(--swap)}
 .size{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
 .facts{font-size:14px;color:var(--soft)}
-.get{grid-column:1/-1;display:flex;flex-wrap:wrap;gap:4px 12px;align-items:center}
-.get button{min-height:40px;margin:6px 0 2px;padding:0 16px;border:1px solid var(--line);border-radius:8px;background:none;font-size:15px;font-weight:600;cursor:pointer}
-.get button:hover{background:var(--raise)}
-.get button:disabled{color:var(--soft);cursor:default;background:none}
+.grab{grid-column:1/-1;display:flex;flex-wrap:wrap;gap:4px 12px;align-items:center}
+.grab button{min-height:40px;margin:6px 0 2px;padding:0 16px;border:1px solid var(--line);border-radius:8px;background:none;font-size:15px;font-weight:600;cursor:pointer}
+.grab button:hover{background:var(--raise)}
+.grab button:disabled{color:var(--soft);cursor:default;background:none}
 dialog{width:min(420px,calc(100% - 32px));padding:24px;border:1px solid var(--line);border-radius:12px;background:var(--bg);color:var(--ink)}
 dialog::backdrop{background:rgb(0 0 0/.6)}
 dialog p{margin-top:8px}
 dialog form{display:flex;gap:10px;margin-top:20px}
 dialog button{flex:1;min-height:44px;border:1px solid var(--line);border-radius:8px;background:none;font-weight:600;cursor:pointer}
 dialog button[value=yes]{background:var(--ink);border-color:var(--ink);color:var(--bg)}
-.get span{font-size:14px;color:var(--soft)}
+.grab span{font-size:14px;color:var(--soft)}
 .links{text-align:right;font-size:14px;white-space:nowrap}
 .links a{display:inline-block;padding:6px 0 6px 12px;margin:-6px 0}
 .out .group,.out .size{color:var(--soft);font-weight:400}
@@ -160,11 +175,60 @@ details p{white-space:pre-wrap;overflow-wrap:anywhere;max-width:70ch}
   };
   const FILTERS = [
     ['all', 'All', () => true],
+    ['busy', 'Downloading', show => show.seasons.some(season => downloadsOf(show, season).length)],
     ['on', 'On SeaDex', show => show.owned.length && show.owned.every(s => s.state === 'best' || s.state === 'other')],
     ['swap', 'Can switch', show => show.owned.some(s => s.state === 'swap')],
     ['get', 'Can download', show => show.seasons.some(s => s.state === 'get')],
     ['none', 'No SeaDex release', show => show.owned.some(s => s.state === 'none')],
   ];
+
+  // What is being downloaded now, and releases sent to Sonarr that aren't in there yet.
+  let queue = [];
+  const sent = new Set();
+  // Functions that update the parts of the open show that depend on the queue.
+  const watched = [];
+  const DOWNLOAD = {
+    queued: 'Queued',
+    downloading: 'Downloading',
+    stalled: 'Stalled',
+    paused: 'Paused',
+    importing: 'Importing',
+    problem: 'Needs attention',
+  };
+  // The most pressing state first.
+  const ORDER = ['problem', 'downloading', 'stalled', 'importing', 'paused', 'queued'];
+  const percent = download => `${Math.floor(download.progress * 100)}%`;
+  const timeLeft = seconds => seconds >= 86400 ? `${Math.round(seconds / 86400)} d left`
+    : seconds >= 3600 ? `${Math.round(seconds / 3600)} h left` : `${Math.max(1, Math.round(seconds / 60))} min left`;
+  // One download that stands for all of them.
+  const combine = downloads => downloads.length && {
+    state: ORDER.find(state => downloads.some(item => item.state === state)),
+    progress: downloads.reduce((sum, item) => sum + item.progress, 0) / downloads.length,
+    secondsLeft: Math.max(...downloads.map(item => item.secondsLeft || 0)),
+    problem: downloads.map(item => item.problem).find(Boolean),
+  };
+  // Leaves out finished torrents whose files are already in the season.
+  const downloadsOf = (show, season) => queue.filter(item => item.tvdbId === show.tvdbId && item.season === season.number
+    && !(item.state === 'importing' && season.entries.some(entry => entry.releases.some(release => release.infoHash === item.id && release.files))));
+  const describe = download => [
+    DOWNLOAD[download.state],
+    ['downloading', 'stalled', 'paused'].includes(download.state) && percent(download),
+    download.state === 'downloading' && download.secondsLeft && timeLeft(download.secondsLeft),
+  ].filter(Boolean).join(', ') + (download.problem ? `. Sonarr says: ${download.problem}` : '');
+  const icon = () => {
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    svg.setAttribute('viewBox', '0 0 16 16');
+    svg.setAttribute('aria-hidden', 'true');
+    path.setAttribute('d', 'M8 2v8M4.5 7 8 10.5 11.5 7M3 13.5h10');
+    svg.append(path);
+    return svg;
+  };
+  const progressBar = download => {
+    const fill = el('i');
+    fill.style.width = `${Math.max(2, download.progress * 100)}%`;
+    return el('div', { className: `progress ${download.state}` }, fill);
+  };
 
   let shows = [];
   let filter = 'all';
@@ -180,35 +244,46 @@ details p{white-space:pre-wrap;overflow-wrap:anywhere;max-width:70ch}
     const bar = el('div', { className: 'bar' });
     bar.setAttribute('aria-hidden', 'true');
     for (const season of show.seasons) bar.append(el('i', { className: season.state }));
-    return el('li', {}, el('a', { href: `#${show.tvdbId}` },
-      poster(show.poster, ''), bar,
-      el('div', { className: 'name' }, show.title),
-      el('div', { className: 'line' }, line)));
+    const status = el('div', { className: 'line' });
+    const cover = el('div', { className: 'cover' }, poster(show.poster, ''));
+    let shown;
+    const node = el('li', {}, el('a', { href: `#${show.tvdbId}` }, cover, bar,
+      el('div', { className: 'name' }, show.title), status));
+    const update = () => {
+      const download = combine(show.seasons.flatMap(season => downloadsOf(show, season)));
+      const text = download ? describe({ ...download, problem: '', secondsLeft: 0 }) : line;
+      const now = download ? `${text}${download.progress}` : text;
+      if (now === shown) return;
+      shown = now;
+      status.textContent = text;
+      while (cover.children.length > 1) cover.lastChild.remove();
+      if (download) cover.append(el('div', { className: `badge ${download.state}` }, icon()), progressBar(download));
+    };
+    update();
+    return { node, update };
   };
 
   const cards = new Map();
+  const drawFilters = () => {
+    $('filters').replaceChildren(...FILTERS.filter(([id, , test]) => id !== 'busy' || filter === id || shows.some(test)).map(([id, name, test]) => {
+      const button = el('button', { type: 'button', id: `filter-${id}`, onclick: () => { filter = id; drawList(); $(`filter-${id}`).focus(); } },
+        id === 'all' ? '' : id === 'busy' ? icon() : el('i', { className: `dot ${id}` }), name, el('span', {}, String(shows.filter(test).length)));
+      button.setAttribute('aria-pressed', String(id === filter));
+      return button;
+    }));
+  };
   const drawList = () => {
     const words = $('search').value.trim().toLowerCase();
     const matches = FILTERS.find(([id]) => id === filter)[2];
     const visible = shows.filter(show => matches(show) && show.title.toLowerCase().includes(words));
     $('grid').replaceChildren(...visible.map(show => {
       if (!cards.has(show)) cards.set(show, card(show));
-      return cards.get(show);
+      return cards.get(show).node;
     }));
     $('status').hidden = visible.length > 0;
     $('status').textContent = shows.length ? 'No shows match.' : 'Sonarr has no anime yet.';
-    $('filters').replaceChildren(...FILTERS.map(([id, name, test]) => {
-      const button = el('button', { type: 'button', id: `filter-${id}`, onclick: () => { filter = id; drawList(); $(`filter-${id}`).focus(); } },
-        id === 'all' ? '' : el('i', { className: `dot ${id}` }), name, el('span', {}, String(shows.filter(test).length)));
-      button.setAttribute('aria-pressed', String(id === filter));
-      return button;
-    }));
+    drawFilters();
   };
-
-  // Downloads Sonarr is working on, by info hash, with their progress and any problem.
-  let queue = {};
-  const sent = new Set();
-  const watched = [];
 
   const confirmDownload = (release, season, show, start) => {
     const dialog = $('confirm');
@@ -224,7 +299,7 @@ details p{white-space:pre-wrap;overflow-wrap:anywhere;max-width:70ch}
 
   const downloadControl = (release, season, show) => {
     if (release.infoHash) watched.push(() => draw());
-    const box = el('div', { className: 'get' });
+    const box = el('div', { className: 'grab' });
     let state = '';
     let problem = '';
     const start = async () => {
@@ -250,28 +325,17 @@ details p{white-space:pre-wrap;overflow-wrap:anywhere;max-width:70ch}
     const note = el('span', { role: 'status' });
     box.append(button, note);
     const draw = () => {
-      const download = queue[release.infoHash];
-      const active = download !== undefined || sent.has(release.infoHash);
+      const download = combine(downloadsOf(show, season).filter(item => item.id === release.infoHash));
+      const active = download || sent.has(release.infoHash);
       const can = release.id && release.torrents === 1 && (!season.files || release.files < season.files);
       box.hidden = !active && !can;
       button.hidden = active;
       button.disabled = state === 'busy';
       button.textContent = state === 'busy' ? 'Sending to Sonarr…' : 'Download';
-      note.textContent = download !== undefined ? (download.progress >= 1 ? 'Downloaded, waiting for Sonarr to import it' : `Downloading, ${Math.floor(download.progress * 100)}% done`) + (download.problem ? `. Sonarr says: ${download.problem}` : '')
-        : active ? 'Sent to Sonarr' : problem;
+      note.textContent = download ? describe({ ...download, problem: '' }) : active ? 'Sent to Sonarr' : problem;
     };
     draw();
     return box;
-  };
-
-  const loadQueue = async () => {
-    if (document.hidden) return;
-    try {
-      const response = await fetch('library/queue');
-      if (!response.ok) return;
-      queue = await response.json();
-      watched.forEach(draw => draw());
-    } catch { /* Shown again on the next try. */ }
   };
 
   const releaseRow = (release, season, show) => {
@@ -302,10 +366,17 @@ details p{white-space:pre-wrap;overflow-wrap:anywhere;max-width:70ch}
          season.files === season.episodes ? plural(season.files, 'episode') : `${season.files} of ${plural(season.episodes, 'episode')}`,
          gb(season.size)].join(', ')
       : plural(season.episodes, 'episode');
+    const status = el('div', { className: 'status' });
+    const update = () => {
+      const download = combine(downloadsOf(show, season));
+      status.replaceChildren(...download ? [icon(), el('span', {}, describe(download)), progressBar(download)] : []);
+    };
+    update();
+    watched.push(update);
     const head = el('div', {},
       el('h3', {}, `Season ${season.number}`),
       el('p', { className: `state ${season.state}` }, STATES[season.state]),
-      el('p', { className: 'soft' }, have, season.monitored ? '' : ', not monitored'));
+      el('p', { className: 'soft' }, have, season.monitored ? '' : ', not monitored'), status);
     const body = el('div', { className: 'full' });
     if (!season.entries.length) body.append(el('p', { className: 'facts' }, 'SeaDex has no entry for this season.'));
     season.entries.forEach((entry, index) => {
@@ -319,10 +390,10 @@ details p{white-space:pre-wrap;overflow-wrap:anywhere;max-width:70ch}
     return el('article', { className: 'season' }, poster(season.poster, ''), head, body);
   };
 
-  const route = () => {
+  const route = keepPlace => {
     const show = shows.find(item => String(item.tvdbId) === location.hash.slice(1));
     if (show) {
-      if (!$('list').hidden) scroll = window.scrollY;
+      if (!$('list').hidden && !keepPlace) scroll = window.scrollY;
       watched.length = 0;
       $('show').replaceChildren(
         el('a', { className: 'back', href: '#' }, '← All shows'),
@@ -334,34 +405,51 @@ details p{white-space:pre-wrap;overflow-wrap:anywhere;max-width:70ch}
     $('list').hidden = !!show;
     $('show').hidden = !show;
     document.title = show ? show.title : 'Anime on SeaDex';
-    window.scrollTo(0, show ? 0 : scroll);
+    if (!keepPlace) window.scrollTo(0, show ? 0 : scroll);
   };
 
-  const load = async () => {
+  const load = async fresh => {
     try {
-      const response = await fetch('library');
+      const response = await fetch(fresh ? 'library?fresh=true' : 'library');
       const data = await response.json();
       if (!response.ok) throw new Error(data.error);
       shows = data.shows;
+      cards.clear();
       for (const show of shows) {
         for (const season of show.seasons) season.state = stateOf(season);
         show.owned = show.seasons.filter(season => season.files);
       }
       $('filters').hidden = $('search').hidden = !shows.length;
       drawList();
-      route();
+      route(fresh);
     } catch (error) {
+      if (fresh) return;
       $('status').textContent = `${error.message || 'Something went wrong'}. Reload the page to try again.`;
     }
   };
 
+  // Keeps the page current. Once something finishes, its season is read again.
+  const loadQueue = async () => {
+    if (document.hidden || !shows.length) return;
+    try {
+      const response = await fetch('library/queue');
+      if (!response.ok) return;
+      const before = new Set(queue.map(item => item.id));
+      queue = await response.json();
+      for (const item of queue) { sent.delete(item.id); before.delete(item.id); }
+      if (before.size) { await load(true); return; }
+      for (const item of cards.values()) item.update();
+      watched.forEach(update => update());
+      drawFilters();
+    } catch { /* The next try is in a few seconds. */ }
+  };
+
   $('search').addEventListener('input', drawList);
-  window.addEventListener('hashchange', route);
+  window.addEventListener('hashchange', () => route());
   history.scrollRestoration = 'manual';
   document.addEventListener('visibilitychange', loadQueue);
-  setInterval(loadQueue, 15000);
-  loadQueue();
-  load();
+  setInterval(loadQueue, 10000);
+  load().then(loadQueue);
 }
 </script>
 </body>
