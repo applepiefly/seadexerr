@@ -247,7 +247,9 @@ details p{white-space:pre-wrap;overflow-wrap:anywhere;max-width:70ch}
       el('div', { className: 'name' }, show.title), status));
     const update = () => {
       const download = combine(show.seasons.flatMap(season => downloadsOf(show, season)));
-      const text = download ? describe({ ...download, problem: '', secondsLeft: 0 }) : line;
+      // Short enough for one line on a phone. The icon says it is downloading.
+      const text = !download ? line : download.state === 'downloading' ? percent(download)
+        : describe({ ...download, problem: '' });
       const now = download ? `${text}${download.progress}` : text;
       if (now === shown) return;
       shown = now;
