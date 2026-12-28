@@ -120,8 +120,10 @@ Sonarr.
 
 Open `http://seadexerr:2071/` in a browser to see the anime in Sonarr with the
 release each season has and everything Seadex lists for it. A file counts as being
-from a Seadex release when their sizes match exactly. The page can't change
-anything, but has no login, so don't expose it to the internet.
+from a Seadex release when their sizes match exactly. 
+**Download** has Sonarr search for the season and grab that release, even if Sonarr
+wouldn't upgrade to it by itself. The new files then replace the ones you have. The
+page has no login, so don't expose it to the internet.
 
 It uses Sonarr's posters. Set `PLEX_URL` and `PLEX_TOKEN` to use the show and
 season posters you chose in Plex instead.

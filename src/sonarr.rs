@@ -3,10 +3,12 @@ use std::{
     io::ErrorKind,
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
-use reqwest::{Client, Response};
-use serde::{Deserialize, de::DeserializeOwned};
+use reqwest::{Client, Method, RequestBuilder, Response};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::json;
 use thiserror::Error;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::sync::{Mutex, RwLock};
@@ -18,6 +20,8 @@ use crate::ids::TvdbId;
 use crate::newer::{Grab, SeasonFiles};
 
 const CACHE_FILENAME: &str = "sonarr_titles.json";
+/// Sonarr waits for all of its indexers when searching.
+const SEARCH_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone)]
 pub struct SonarrClient {
@@ -169,6 +173,70 @@ impl SonarrClient {
         .await
     }
 
+    /// The downloads in Sonarr's queue, by lowercase info hash.
+    pub async fn queue(&self) -> Result<HashMap<String, Download>, SonarrError> {
+        let queue: Queue = self
+            .get("api/v3/queue", &[("pageSize", "1000".to_string())])
+            .await?;
+        Ok(queue
+            .records
+            .into_iter()
+            .filter_map(|item| {
+                let progress = if item.size > 0.0 {
+                    1.0 - item.sizeleft / item.size
+                } else {
+                    0.0
+                };
+                let problem = item
+                    .status_messages
+                    .into_iter()
+                    .find_map(|status| status.messages.into_iter().next())
+                    .or(item.error_message);
+                Some((
+                    item.download_id?.to_lowercase(),
+                    Download { progress, problem },
+                ))
+            })
+            .collect())
+    }
+
+    /// Has Sonarr search for a season and download the release with this SeaDex
+    /// record id, even if it isn't an upgrade. Returns whether the search found it.
+    pub async fn download(
+        &self,
+        series_id: u32,
+        season: u32,
+        record_id: &str,
+    ) -> Result<bool, SonarrError> {
+        let params = [
+            ("seriesId", series_id.to_string()),
+            ("seasonNumber", season.to_string()),
+        ];
+        let request = self.request(Method::GET, "api/v3/release", &params)?;
+        let found: Vec<FoundRelease> = check(request.timeout(SEARCH_TIMEOUT).send().await?)
+            .await?
+            .json()
+            .await?;
+
+        let suffix = format!("({record_id})");
+        let Some(release) = found
+            .iter()
+            .find(|release| release.title.ends_with(&suffix))
+        else {
+            return Ok(false);
+        };
+        let request = self.request(Method::POST, "api/v3/release", &[])?;
+        check(
+            request
+                .timeout(SEARCH_TIMEOUT)
+                .json(&json!({ "guid": release.guid, "indexerId": release.indexer_id }))
+                .send()
+                .await?,
+        )
+        .await?;
+        Ok(true)
+    }
+
     async fn get<T: DeserializeOwned>(
         &self,
         path: &str,
@@ -178,28 +246,23 @@ impl SonarrClient {
     }
 
     async fn send(&self, path: &str, params: &[(&str, String)]) -> Result<Response, SonarrError> {
+        check(self.request(Method::GET, path, params)?.send().await?).await
+    }
+
+    fn request(
+        &self,
+        method: Method,
+        path: &str,
+        params: &[(&str, String)],
+    ) -> Result<RequestBuilder, SonarrError> {
         let mut url = self.config.url.join(path).map_err(SonarrError::Url)?;
         if !params.is_empty() {
             url.query_pairs_mut().extend_pairs(params);
         }
-
-        let response = self
+        Ok(self
             .http
-            .get(url)
-            .header("X-Api-Key", &self.config.api_key)
-            .send()
-            .await?;
-
-        let status = response.status();
-        if !status.is_success() {
-            return Err(SonarrError::Status {
-                path: path.to_string(),
-                status: status.as_u16(),
-                body: response.text().await.unwrap_or_default(),
-            });
-        }
-
-        Ok(response)
+            .request(method, url)
+            .header("X-Api-Key", &self.config.api_key))
     }
 
     async fn cached_title(&self, tvdb_id: TvdbId) -> Option<String> {
@@ -255,6 +318,59 @@ impl SonarrClient {
 struct SeriesLookupEntry {
     #[serde(default)]
     title: Option<String>,
+}
+
+async fn check(response: Response) -> Result<Response, SonarrError> {
+    let status = response.status();
+    if status.is_success() {
+        return Ok(response);
+    }
+    Err(SonarrError::Status {
+        path: response.url().path().to_string(),
+        status: status.as_u16(),
+        body: response.text().await.unwrap_or_default(),
+    })
+}
+
+#[derive(Debug, Deserialize)]
+struct Queue {
+    #[serde(default)]
+    records: Vec<QueueItem>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct QueueItem {
+    download_id: Option<String>,
+    #[serde(default)]
+    size: f64,
+    #[serde(default)]
+    sizeleft: f64,
+    #[serde(default)]
+    status_messages: Vec<StatusMessage>,
+    error_message: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct StatusMessage {
+    #[serde(default)]
+    messages: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Download {
+    /// From 0 to 1.
+    pub progress: f64,
+    /// Why Sonarr can't download or import it.
+    pub problem: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FoundRelease {
+    guid: String,
+    indexer_id: u32,
+    title: String,
 }
 
 #[derive(Debug, Deserialize)]

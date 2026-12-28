@@ -70,6 +70,17 @@ img{display:block;width:100%;aspect-ratio:2/3;object-fit:cover;background:var(--
 .mark.have{color:var(--best)}.mark.pick{color:var(--swap)}
 .size{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
 .facts{font-size:14px;color:var(--soft)}
+.get{grid-column:1/-1;display:flex;flex-wrap:wrap;gap:4px 12px;align-items:center}
+.get button{min-height:40px;margin:6px 0 2px;padding:0 16px;border:1px solid var(--line);border-radius:8px;background:none;font-size:15px;font-weight:600;cursor:pointer}
+.get button:hover{background:var(--raise)}
+.get button:disabled{color:var(--soft);cursor:default;background:none}
+dialog{width:min(420px,calc(100% - 32px));padding:24px;border:1px solid var(--line);border-radius:12px;background:var(--bg);color:var(--ink)}
+dialog::backdrop{background:rgb(0 0 0/.6)}
+dialog p{margin-top:8px}
+dialog form{display:flex;gap:10px;margin-top:20px}
+dialog button{flex:1;min-height:44px;border:1px solid var(--line);border-radius:8px;background:none;font-weight:600;cursor:pointer}
+dialog button[value=yes]{background:var(--ink);border-color:var(--ink);color:var(--bg)}
+.get span{font-size:14px;color:var(--soft)}
 .links{text-align:right;font-size:14px;white-space:nowrap}
 .links a{display:inline-block;padding:6px 0 6px 12px;margin:-6px 0}
 .out .group,.out .size{color:var(--soft);font-weight:400}
@@ -104,6 +115,15 @@ details p{white-space:pre-wrap;overflow-wrap:anywhere;max-width:70ch}
   </section>
   <section id="show" hidden></section>
 </main>
+<dialog id="confirm" aria-labelledby="confirm-title">
+  <h3 id="confirm-title"></h3>
+  <p id="confirm-what"></p>
+  <p id="confirm-replaces"></p>
+  <form method="dialog">
+    <button id="confirm-no" value="no">Cancel</button>
+    <button id="confirm-yes" value="yes">Download</button>
+  </form>
+</dialog>
 <script>
 {
   const $ = id => document.getElementById(id);
@@ -185,7 +205,76 @@ details p{white-space:pre-wrap;overflow-wrap:anywhere;max-width:70ch}
     }));
   };
 
-  const releaseRow = (release, season) => {
+  // Downloads Sonarr is working on, by info hash, with their progress and any problem.
+  let queue = {};
+  const sent = new Set();
+  const watched = [];
+
+  const confirmDownload = (release, season, show, start) => {
+    const dialog = $('confirm');
+    $('confirm-title').textContent = `Download ${gb(release.size)}?`;
+    $('confirm-what').textContent = `${show.title} season ${season.number}, ${release.group || 'unknown group'}, ${gb(release.episodeSize)} per episode.`;
+    $('confirm-replaces').textContent = season.files
+      ? `It replaces the ${plural(season.files, 'episode')} you have (${season.groups.slice(0, 3).join(', ') || 'unknown group'}, ${gb(season.size)}) once it finishes.`
+      : 'You have no episodes of this season yet.';
+    dialog.returnValue = '';
+    dialog.onclose = () => { if (dialog.returnValue === 'yes') start(); };
+    dialog.showModal();
+  };
+
+  const downloadControl = (release, season, show) => {
+    if (release.infoHash) watched.push(() => draw());
+    const box = el('div', { className: 'get' });
+    let state = '';
+    let problem = '';
+    const start = async () => {
+      state = 'busy';
+      problem = '';
+      draw();
+      try {
+        const response = await fetch('library/download', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ tvdbId: show.tvdbId, season: season.number, release: release.id }),
+        });
+        if (!response.ok) throw new Error((await response.json().catch(() => ({}))).error);
+        sent.add(release.infoHash);
+        setTimeout(loadQueue, 3000);
+      } catch (error) {
+        problem = `${error.message || 'Something went wrong'}. Try again in a minute.`;
+      }
+      state = '';
+      draw();
+    };
+    const button = el('button', { type: 'button', onclick: () => confirmDownload(release, season, show, start) });
+    const note = el('span', { role: 'status' });
+    box.append(button, note);
+    const draw = () => {
+      const download = queue[release.infoHash];
+      const active = download !== undefined || sent.has(release.infoHash);
+      const can = release.id && release.torrents === 1 && (!season.files || release.files < season.files);
+      box.hidden = !active && !can;
+      button.hidden = active;
+      button.disabled = state === 'busy';
+      button.textContent = state === 'busy' ? 'Sending to Sonarr…' : 'Download';
+      note.textContent = download !== undefined ? (download.progress >= 1 ? 'Downloaded, waiting for Sonarr to import it' : `Downloading, ${Math.floor(download.progress * 100)}% done`) + (download.problem ? `. Sonarr says: ${download.problem}` : '')
+        : active ? 'Sent to Sonarr' : problem;
+    };
+    draw();
+    return box;
+  };
+
+  const loadQueue = async () => {
+    if (document.hidden) return;
+    try {
+      const response = await fetch('library/queue');
+      if (!response.ok) return;
+      queue = await response.json();
+      watched.forEach(draw => draw());
+    } catch { /* Shown again on the next try. */ }
+  };
+
+  const releaseRow = (release, season, show) => {
     const facts = [
       release.best ? 'Best' : 'Alternative',
       release.dualAudio ? 'Dual audio' : 'Japanese only',
@@ -203,10 +292,11 @@ details p{white-space:pre-wrap;overflow-wrap:anywhere;max-width:70ch}
         mark && el('span', { className: `mark ${have ? 'have' : 'pick'}` }, mark)),
       el('div', { className: 'size' }, gb(release.size)),
       el('div', { className: 'facts' }, [...facts, `${gb(release.episodeSize)} per episode`].join(', ')),
-      el('div', { className: 'links' }, ...(release.torrents > 1 ? [] : release.links.map(item => link(item.url, item.name)))));
+      el('div', { className: 'links' }, ...(release.torrents > 1 ? [] : release.links.map(item => link(item.url, item.name)))),
+      downloadControl(release, season, show));
   };
 
-  const seasonView = season => {
+  const seasonView = (season, show) => {
     const have = season.files
       ? [season.groups.slice(0, 3).join(', ') || 'Unknown group',
          season.files === season.episodes ? plural(season.files, 'episode') : `${season.files} of ${plural(season.episodes, 'episode')}`,
@@ -220,7 +310,7 @@ details p{white-space:pre-wrap;overflow-wrap:anywhere;max-width:70ch}
     if (!season.entries.length) body.append(el('p', { className: 'facts' }, 'SeaDex has no entry for this season.'));
     season.entries.forEach((entry, index) => {
       if (season.entries.length > 1) body.append(el('p', { className: 'part' }, `SeaDex entry ${index + 1} of ${season.entries.length}`));
-      body.append(el('ul', { className: 'releases' }, ...entry.releases.map(release => releaseRow(release, season))));
+      body.append(el('ul', { className: 'releases' }, ...entry.releases.map(release => releaseRow(release, season, show))));
       const notes = el('details', {}, el('summary', {}, 'SeaDex notes'),
         entry.notes ? el('p', {}, entry.notes) : '',
         el('p', {}, link(`https://releases.moe/${entry.anilistId}/`, 'Open on SeaDex')));
@@ -233,12 +323,13 @@ details p{white-space:pre-wrap;overflow-wrap:anywhere;max-width:70ch}
     const show = shows.find(item => String(item.tvdbId) === location.hash.slice(1));
     if (show) {
       if (!$('list').hidden) scroll = window.scrollY;
+      watched.length = 0;
       $('show').replaceChildren(
         el('a', { className: 'back', href: '#' }, '← All shows'),
         el('div', { className: 'top' }, poster(show.poster, ''), el('div', {},
           el('h2', {}, show.title),
           el('p', { className: 'soft' }, [show.year || '', plural(show.seasons.length, 'season'), gb(show.seasons.reduce((sum, s) => sum + s.size, 0))].filter(Boolean).join(', ')))),
-        ...show.seasons.map(seasonView));
+        ...show.seasons.map(season => seasonView(season, show)));
     }
     $('list').hidden = !!show;
     $('show').hidden = !show;
@@ -267,6 +358,9 @@ details p{white-space:pre-wrap;overflow-wrap:anywhere;max-width:70ch}
   $('search').addEventListener('input', drawList);
   window.addEventListener('hashchange', route);
   history.scrollRestoration = 'manual';
+  document.addEventListener('visibilitychange', loadQueue);
+  setInterval(loadQueue, 15000);
+  loadQueue();
   load();
 }
 </script>

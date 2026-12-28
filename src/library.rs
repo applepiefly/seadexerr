@@ -1,4 +1,5 @@
-//! A read-only page that shows the anime in Sonarr next to what SeaDex lists for it.
+//! A page that shows the anime in Sonarr next to what SeaDex lists for it, and can
+//! have Sonarr download a release.
 
 use std::collections::{HashMap, HashSet, hash_map::DefaultHasher};
 use std::hash::{Hash, Hasher};
@@ -10,15 +11,16 @@ use axum::{
     Json, Router,
     body::Bytes,
     extract::{Path, State},
-    http::{HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{Html, IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::{Mutex, RwLock, Semaphore};
 use tokio::task::JoinSet;
 use tracing::{info, warn};
+use url::{Host, Url};
 
 use crate::ids::{AniListId, TvdbId};
 use crate::plex::{PlexClient, Posters};
@@ -41,6 +43,8 @@ struct Library {
     current: RwLock<Option<Arc<Snapshot>>>,
     /// Held while updating, so that only one update runs at a time.
     update: Mutex<()>,
+    /// Held while Sonarr searches, to go easy on its indexers.
+    search: Mutex<()>,
 }
 
 struct Snapshot {
@@ -49,6 +53,8 @@ struct Snapshot {
     posters: Posters,
     /// Sonarr's series ids, for shows without a poster in Plex.
     series: HashMap<TvdbId, u32>,
+    /// The releases that can be downloaded, by series, season and record id.
+    downloadable: HashSet<(TvdbId, u32, String)>,
 }
 
 pub fn router(service: Arc<SearchService>, plex: Option<PlexClient>) -> Router {
@@ -57,10 +63,13 @@ pub fn router(service: Arc<SearchService>, plex: Option<PlexClient>) -> Router {
         plex,
         current: RwLock::new(None),
         update: Mutex::new(()),
+        search: Mutex::new(()),
     });
     Router::new()
         .route("/", get(page))
         .route("/library", get(overview))
+        .route("/library/queue", get(queue))
+        .route("/library/download", post(download))
         .route("/library/poster/{tvdb_id}/{season}", get(poster))
         .with_state(library)
 }
@@ -84,6 +93,102 @@ async fn overview(State(library): State<Arc<Library>>) -> Response {
             let body = json!({ "error": error.to_string() });
             (StatusCode::BAD_GATEWAY, Json(body)).into_response()
         }
+    }
+}
+
+async fn queue(State(library): State<Arc<Library>>) -> Response {
+    let Some(sonarr) = &library.service.sonarr else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    match sonarr.queue().await {
+        Ok(queue) => ([(header::CACHE_CONTROL, "no-store")], Json(queue)).into_response(),
+        Err(error) => {
+            let error = format!("{:#}", anyhow::Error::from(error));
+            warn!(error, "failed to read Sonarr's queue");
+            StatusCode::BAD_GATEWAY.into_response()
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DownloadRequest {
+    tvdb_id: TvdbId,
+    season: u32,
+    /// The SeaDex record id of the release.
+    release: String,
+}
+
+/// Has Sonarr download a release. Other websites can't call this from a visitor's
+/// browser: [`Json`] only accepts a content type they need permission for, and
+/// [`is_same_site`] stops ones that point their own domain at this server.
+async fn download(
+    State(library): State<Arc<Library>>,
+    headers: HeaderMap,
+    Json(request): Json<DownloadRequest>,
+) -> Response {
+    if !is_same_site(&headers, library.service.config.public_base_url.as_ref()) {
+        warn!("refused a download requested through an unknown address");
+        let body = json!({
+            "error": "Open this page by IP address, or set SEADEXERR_PUBLIC_BASE_URL"
+        });
+        return (StatusCode::FORBIDDEN, Json(body)).into_response();
+    }
+    let (status, error) = match library.download(&request).await {
+        Ok(true) => {
+            info!(
+                tvdb_id = %request.tvdb_id,
+                season = request.season,
+                torrent_id = request.release,
+                "sent a release to Sonarr"
+            );
+            return StatusCode::NO_CONTENT.into_response();
+        }
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            "Sonarr's search didn't find this release",
+        ),
+        Err(error) => {
+            warn!(
+                error = format!("{error:#}"),
+                "failed to send a release to Sonarr"
+            );
+            (
+                StatusCode::BAD_GATEWAY,
+                "Sonarr couldn't start this download",
+            )
+        }
+    };
+    (status, Json(json!({ "error": error }))).into_response()
+}
+
+/// Whether a request comes from this page, opened through a local address or the
+/// configured public one.
+fn is_same_site(headers: &HeaderMap, public_url: Option<&Url>) -> bool {
+    let text = |name| {
+        headers
+            .get(name)
+            .and_then(|value: &HeaderValue| value.to_str().ok())
+    };
+    let Some(address) = text(header::HOST) else {
+        return false;
+    };
+    if let Some(origin) = text(header::ORIGIN)
+        && origin.split_once("://").map(|(_, host)| host) != Some(address)
+    {
+        return false;
+    }
+    let Ok(url) = Url::parse(&format!("http://{address}")) else {
+        return false;
+    };
+    match url.host() {
+        Some(Host::Domain(domain)) => {
+            !domain.contains('.')
+                || domain.ends_with(".local")
+                || public_url.and_then(Url::host_str) == Some(domain)
+        }
+        Some(_) => true,
+        None => false,
     }
 }
 
@@ -199,6 +304,19 @@ impl Library {
             "updated the overview"
         );
 
+        let downloadable = shows
+            .iter()
+            .flat_map(|show| show.seasons.iter().map(move |season| (show, season)))
+            .flat_map(|(show, season)| {
+                season
+                    .entries
+                    .iter()
+                    .flat_map(|entry| &entry.releases)
+                    .filter_map(|release| release.id.clone())
+                    .map(|id| (show.tvdb_id, season.number, id))
+            })
+            .collect();
+
         Ok(Snapshot {
             created: Instant::now(),
             json: serde_json::to_vec(&json!({ "shows": shows }))?.into(),
@@ -207,7 +325,25 @@ impl Library {
                 .iter()
                 .map(|(series, _)| (series.tvdb_id, series.id))
                 .collect(),
+            downloadable,
         })
+    }
+
+    async fn download(self: &Arc<Self>, request: &DownloadRequest) -> Result<bool> {
+        let snapshot = self.snapshot().await?;
+        let (Some(sonarr), Some(series_id)) =
+            (&self.service.sonarr, snapshot.series.get(&request.tvdb_id))
+        else {
+            return Ok(false);
+        };
+        let release = (request.tvdb_id, request.season, request.release.clone());
+        if !snapshot.downloadable.contains(&release) {
+            return Ok(false);
+        }
+        let _searching = self.search.lock().await;
+        Ok(sonarr
+            .download(*series_id, request.season, &request.release)
+            .await?)
     }
 
     async fn posters(&self) -> Posters {
@@ -331,6 +467,10 @@ struct EntryView {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ReleaseView {
+    /// Set if Sonarr can find this in a search for the season.
+    id: Option<String>,
+    /// Lowercase, for finding it in Sonarr's queue.
+    info_hash: Option<String>,
     group: String,
     links: Vec<Link>,
     /// More than one if the group released its episodes separately.
@@ -495,6 +635,16 @@ fn entry_view(
             .as_ref()
             .is_some_and(|torrent| picks.contains(torrent.id.as_str()));
         let rejection = rejection(listing, scoring);
+        let id = listing
+            .torrent
+            .as_ref()
+            .filter(|_| searched && rejection.is_none())
+            .map(|torrent| torrent.id.clone());
+        let info_hash = listing
+            .torrent
+            .as_ref()
+            .and_then(|torrent| torrent.info_hash.as_deref())
+            .map(str::to_lowercase);
 
         let key = (
             listing.release_group.as_str(),
@@ -505,6 +655,13 @@ fn entry_view(
             let release = &mut releases[*index];
             release.links.push(link);
             release.pick |= pick;
+            if release.id.is_none() {
+                release.id = id;
+            }
+            // Private trackers' hashes can be redacted, so prefer a public one.
+            if listing.tracker == "Nyaa" || release.info_hash.is_none() {
+                release.info_hash = info_hash;
+            }
             // Available if any of the trackers has it. Otherwise, the reason from
             // one that is set up says more than the tracker missing.
             release.rejection = match (release.rejection.take(), rejection) {
@@ -536,6 +693,8 @@ fn entry_view(
         }
         seen.insert(key, releases.len());
         releases.push(ReleaseView {
+            id,
+            info_hash,
             group: listing.release_group.clone(),
             links: vec![link],
             best: listing.is_best,
@@ -642,6 +801,29 @@ mod tests {
     }
 
     #[test]
+    fn only_accepts_requests_from_the_page() {
+        let public = Url::parse("https://anime.example.com/").unwrap();
+        let check = |host: &str, origin: Option<&str>| {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::HOST, host.parse().unwrap());
+            if let Some(origin) = origin {
+                headers.insert(header::ORIGIN, origin.parse().unwrap());
+            }
+            is_same_site(&headers, Some(&public))
+        };
+        assert!(check("192.168.1.2:2071", Some("http://192.168.1.2:2071")));
+        assert!(check("anime.local", Some("http://anime.local")));
+        assert!(check("seadexerr:2071", None));
+        assert!(check(
+            "anime.example.com",
+            Some("https://anime.example.com")
+        ));
+        assert!(!check("192.168.1.2:2071", Some("https://evil.example")));
+        assert!(!check("192.168.1.2:2071", Some("null")));
+        assert!(!check("evil.example", Some("http://evil.example")));
+    }
+
+    #[test]
     fn merges_trackers_of_a_release() {
         let listings = vec![
             listing("Other", "AB", 2, &[7, 8]),
@@ -654,6 +836,8 @@ mod tests {
         assert_eq!(releases[0].links.len(), 2);
         assert_eq!(releases[0].files, 2);
         assert!(releases[0].pick);
+        assert_eq!(releases[0].id.as_deref(), Some("Group21"));
+        assert_eq!(releases[1].id, None);
         assert_eq!(releases[0].rejection, None);
         assert_eq!(releases[1].rejection.as_deref(), Some("Only on AB"));
         assert!(!releases[1].pick);
