@@ -93,7 +93,7 @@ In Sonarr or Radarr:
 
 When several releases exist for the same entry, Seadexerr picks the one you'd
 prefer. By default it favors the Best release, unless its episodes are well over
-4 GB and there is a smaller one. To change what wins, make a `scoring.toml` in
+3 GB and there is a smaller one. To change what wins, make a `scoring.toml` in
 your data directory.
 
 See [`example_scoring.toml`](example_scoring.toml) for a fully commented file.

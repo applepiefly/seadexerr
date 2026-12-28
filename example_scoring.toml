@@ -15,7 +15,7 @@ exclude_remuxes = true
 # Season packs only. For each GB a typical episode is over `episode_gb`, the
 # release loses `oversize_weight` points. Larger releases can still win, e.g. when
 # there is nothing else. Set `episode_gb = 0` to turn this off.
-episode_gb = 4
+episode_gb = 3
 oversize_weight = 75
 
 # What to do when a new Best release is newer than the one Sonarr's files came

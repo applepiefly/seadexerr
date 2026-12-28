@@ -404,13 +404,15 @@ struct TorrentFile {
     name: String,
 }
 
-/// Counts files at least half the size of the largest one, so extras like
+/// Counts files at least half the size of a typical one, so extras like
 /// creditless OPs, trailers, subtitles and soundtracks aren't counted as features.
+/// Comparing with the largest file instead would miss the regular episodes of a
+/// season with a double-length one.
 fn count_features(files: &[TorrentFile]) -> usize {
-    let largest = files.iter().map(|file| file.length).max().unwrap_or(0);
+    let typical = episode_size(files);
     files
         .iter()
-        .filter(|file| file.length >= largest / 2)
+        .filter(|file| file.length >= typical / 2)
         .count()
 }
 
@@ -660,6 +662,11 @@ mod tests {
         // A batch has several features of similar size.
         let batch = [make_file(900), make_file(1000), make_file(30)];
         assert_eq!(count_features(&batch), 2);
+
+        // A season with a double-length premiere is still a season.
+        let mut season: Vec<TorrentFile> = (0..11).map(|_| make_file(2400)).collect();
+        season.push(make_file(6000));
+        assert_eq!(count_features(&season), 12);
 
         assert_eq!(count_features(&[]), 0);
     }

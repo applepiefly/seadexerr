@@ -30,7 +30,7 @@ fn default_require_tags() -> Vec<String> {
 }
 
 fn default_episode_gb() -> f64 {
-    4.0
+    3.0
 }
 
 /// A Best release up to 1.3 GB over the limit still beats a smaller one that
@@ -438,11 +438,14 @@ mod tests {
         };
 
         // Larger wins up to the limit, and smaller wins past it.
-        assert_eq!(winner(pack("3.9", 3.9, true), pack("2", 2.0, true)), "3.9");
-        assert_eq!(winner(pack("5", 5.0, true), pack("2", 2.0, true)), "2");
+        assert_eq!(winner(pack("2.9", 2.9, true), pack("2", 2.0, true)), "2.9");
+        assert_eq!(winner(pack("4", 4.0, true), pack("2", 2.0, true)), "2");
         // A Best release can be a bit over, but not far over.
-        assert_eq!(winner(pack("4.8", 4.8, true), pack("2", 2.0, false)), "4.8");
-        assert_eq!(winner(pack("7", 7.0, true), pack("2", 2.0, false)), "2");
+        assert_eq!(winner(pack("4.2", 4.2, true), pack("2", 2.0, false)), "4.2");
+        assert_eq!(
+            winner(pack("5.2", 5.2, true), pack("2.6", 2.6, false)),
+            "2.6"
+        );
         // With nothing smaller around, an oversized release still wins.
         assert_eq!(scoring.priorities(&[pack("7", 7.0, true)]), vec![true]);
     }
