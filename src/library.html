@@ -73,7 +73,7 @@ svg{flex:none;width:18px;height:18px;fill:none;stroke:currentColor;stroke-width:
 .season>div{max-width:900px}
 .state{margin-top:2px;font-weight:600}
 .state.best{color:var(--best)}.state.other,.state.part{color:var(--other)}.state.swap,.state.get{color:var(--swap)}.state.none,.state.empty{color:var(--soft)}
-.part{margin:18px 0 0;font-size:15px;font-weight:600}
+.entry{margin:18px 0 0;font-size:15px;font-weight:600}
 .releases{margin:12px 0 0;padding:0;list-style:none}
 .releases li{display:grid;grid-template-columns:1fr auto;gap:2px 16px;padding:10px 0;border-top:1px solid var(--line)}
 .releases li:first-child{border-top:0}
@@ -380,7 +380,7 @@ details p{white-space:pre-wrap;overflow-wrap:anywhere;max-width:70ch}
     const body = el('div', { className: 'full' });
     if (!season.entries.length) body.append(el('p', { className: 'facts' }, 'SeaDex has no entry for this season.'));
     season.entries.forEach((entry, index) => {
-      if (season.entries.length > 1) body.append(el('p', { className: 'part' }, `SeaDex entry ${index + 1} of ${season.entries.length}`));
+      if (season.entries.length > 1) body.append(el('p', { className: 'entry' }, `SeaDex entry ${index + 1} of ${season.entries.length}`));
       body.append(el('ul', { className: 'releases' }, ...entry.releases.map(release => releaseRow(release, season, show))));
       const notes = el('details', {}, el('summary', {}, 'SeaDex notes'),
         entry.notes ? el('p', {}, entry.notes) : '',
