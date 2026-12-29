@@ -596,6 +596,8 @@ struct ReleaseView {
     tags: Vec<String>,
     size: u64,
     episode_size: u64,
+    /// How many full-length files it has. It can cover only a part of the season.
+    episodes: usize,
     /// How many of the season's files are from this release.
     files: usize,
     /// Whether this is what Sonarr would be offered first.
@@ -815,6 +817,7 @@ fn entry_view(
                 release.torrents += 1;
                 release.size += listing.size_bytes;
                 release.files += have;
+                release.episodes += listing.feature_count;
                 continue;
             }
             singles.insert(key, releases.len());
@@ -831,6 +834,7 @@ fn entry_view(
             tags: listing.tags.clone(),
             size: listing.size_bytes,
             episode_size: listing.episode_bytes,
+            episodes: listing.feature_count,
             files: have,
             torrents: 1,
             pick,
@@ -963,6 +967,7 @@ mod tests {
         assert_eq!(releases[0].group, "Group");
         assert_eq!(releases[0].links.len(), 2);
         assert_eq!(releases[0].files, 2);
+        assert_eq!(releases[0].episodes, 2);
         assert!(releases[0].pick);
         assert_eq!(releases[0].id.as_deref(), Some("Group21"));
         assert_eq!(releases[1].id, None);

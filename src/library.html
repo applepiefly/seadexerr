@@ -324,7 +324,7 @@ details p{white-space:pre-wrap;overflow-wrap:anywhere;max-width:70ch}
     const draw = () => {
       const download = combine(downloadsOf(show, season).filter(item => item.id === release.infoHash));
       const active = download || sent.has(release.infoHash);
-      const can = release.id && release.torrents === 1 && (!season.files || release.files < season.files);
+      const can = release.id && release.torrents === 1 && !hasAll(release, season);
       box.hidden = !active && !can;
       button.hidden = active;
       button.disabled = state === 'busy';
@@ -334,6 +334,8 @@ details p{white-space:pre-wrap;overflow-wrap:anywhere;max-width:70ch}
     draw();
     return box;
   };
+
+  const hasAll = (release, season) => release.files > 0 && release.files >= Math.min(season.files, release.episodes);
 
   const releaseRow = (release, season, show) => {
     const facts = [
@@ -346,7 +348,7 @@ details p{white-space:pre-wrap;overflow-wrap:anywhere;max-width:70ch}
     if (onlyOn) facts.push(onlyOn);
     if (release.torrents > 1) facts.push(`${release.torrents} separate torrents`);
     const have = release.files > 0;
-    const mark = have ? (release.files === season.files ? 'You have this' : `You have ${plural(release.files, 'episode')}`)
+    const mark = have ? (hasAll(release, season) ? 'You have this' : `You have ${plural(release.files, 'episode')}`)
       : release.pick ? 'First choice' : '';
     return el('li', { className: release.rejection && !have ? 'out' : '' },
       el('div', {}, el('span', { className: 'group' }, release.group || 'Unknown group'),
